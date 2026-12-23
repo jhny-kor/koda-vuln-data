@@ -10,3 +10,4 @@
 .collector.lock
 *.part
 .DS_Store
+.omc/
