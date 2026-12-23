@@ -1,0 +1,12 @@
+# 받은 원본과 빌드 결과. 다시 배포하지 않습니다(설계서 5.2절).
+/kisa/
+/nvd/
+/grype-db/
+/tools/
+/assets/
+/raw/
+/state/
+/build/
+.collector.lock
+*.part
+.DS_Store

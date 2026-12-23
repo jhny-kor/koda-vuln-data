@@ -1,0 +1,343 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:koda:knowledge:claim:1.0",
+  "title": "knowledge.db claim 한 행 (value와 locator를 JSON으로 푼 상태)",
+  "type": "object",
+  "required": ["subject", "predicate", "object", "value", "asserter", "derivation", "record_id", "locator"],
+  "additionalProperties": false,
+  "properties": {
+    "id": {"$ref": "#/$defs/sha256"},
+    "subject": {"$ref": "#/$defs/entityId"},
+    "predicate": {"type": "string"},
+    "object": {"anyOf": [{"type": "null"}, {"$ref": "#/$defs/entityId"}]},
+    "value": {"type": ["object", "null"]},
+    "asserter": {
+      "type": "string",
+      "pattern": "^(cve-program|nist-nvd|github|kisa|cisa-kev|first-epss|mitre|go-security|rustsec|koda-curation|(cna|adp):[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}|vendor:[a-z0-9.-]+)$"
+    },
+    "derivation": {"type": "string", "pattern": "^(verbatim|parsed:[A-Z0-9]+(-[A-Z0-9]+)*(\\+[A-Z0-9]+(-[A-Z0-9]+)*)*)$"},
+    "record_id": {"type": "string", "pattern": "^(cvelist|nvd|kev|epss|kisa|cwe|capec|ghsa|go|rustsec|curation|csaf\\.[a-z0-9.-]+):.+$"},
+    "locator": {"type": "array", "minItems": 1, "items": {"type": "string"}}
+  },
+  "oneOf": [
+    {"$ref": "#/$defs/hasNotice"},
+    {"$ref": "#/$defs/link"},
+    {"$ref": "#/$defs/product_status"},
+    {"$ref": "#/$defs/fixed_in"},
+    {"$ref": "#/$defs/informational"},
+    {"$ref": "#/$defs/vex"},
+    {"$ref": "#/$defs/hasAssessment"},
+    {"$ref": "#/$defs/catalogEntry"},
+    {"$ref": "#/$defs/withdrawn"},
+    {"$ref": "#/$defs/hasTag"}
+  ],
+  "$defs": {
+    "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "decimal": {"type": "string", "pattern": "^[0-9]+(\\.[0-9]+)?([eE][-+]?[0-9]+)?$"},
+    "date": {"type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$"},
+    "timestamp": {"type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?Z$"},
+    "entityId": {
+      "type": "string",
+      "pattern": "^(vuln:(CVE-[0-9]{4}-[0-9]{4,19}|GHSA(-[23456789cfghjmpqrvwx]{4}){3}|GO-[0-9]{4}-[0-9]{4,}|RUSTSEC-[0-9]{4}-[0-9]{4}|KISA-B[0-9]{7}-[0-9]{1,12})|adv:(KISA-B[0-9]{7}-[0-9]{1,12}|GHSA(-[23456789cfghjmpqrvwx]{4}){3}|GO-[0-9]{4}-[0-9]{4,}|RUSTSEC-[0-9]{4}-[0-9]{4}|CSAF-.+)|purl:pkg:.+|cpe:2\\.3:[aho]:.+|product:[a-z0-9-]+|cwe:CWE-[0-9]+|capec:CAPEC-[0-9]+)$"
+    },
+    "scheme": {"type": "string", "pattern": "^(semver|npm|pypi|maven|golang|nuget|rubygems|composer|cargo|deb|rpm|apk|git|unknown|product:[a-z0-9-]+)$"},
+    "productOrNull": {"anyOf": [{"type": "null"}, {"$ref": "#/$defs/product"}]},
+    "product": {
+      "type": "object",
+      "additionalProperties": false,
+      "minProperties": 1,
+      "properties": {
+        "purl": {"type": "string", "pattern": "^pkg:"},
+        "cpe": {"type": "string", "pattern": "^cpe:2\\.3:"},
+        "name": {"type": "string", "minLength": 1},
+        "vendor": {"type": "string", "minLength": 1},
+        "collectionURL": {"type": "string"},
+        "packageName": {"type": "string"}
+      }
+    },
+    "interval": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["status", "kind", "scheme", "parseStatus", "from", "raw"],
+      "properties": {
+        "status": {"enum": ["affected", "unaffected", "unknown"]},
+        "kind": {"enum": ["range", "exact", "all"]},
+        "scheme": {"$ref": "#/$defs/scheme"},
+        "start": {"type": ["string", "null"]},
+        "startInclusive": {"type": ["boolean", "null"]},
+        "upper": {"type": ["string", "null"]},
+        "upperKind": {"enum": ["fixed", "last_affected", "lessThan", "lessThanOrEqual", "none"]},
+        "version": {"type": "string"},
+        "changes": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["at", "status"],
+            "properties": {"at": {"type": "string"}, "status": {"enum": ["affected", "unaffected", "unknown"]}}
+          }
+        },
+        "parseStatus": {
+          "enum": ["ok", "skipped_git", "version_syntax", "sentence", "wildcard", "scheme_unknown", "missing_version_type", "sort_failed", "custom_ranges", "limit_event"]
+        },
+        "from": {"type": "string"},
+        "raw": {}
+      },
+      "allOf": [
+        {
+          "if": {"properties": {"kind": {"const": "range"}, "parseStatus": {"const": "ok"}}},
+          "then": {"required": ["start", "startInclusive", "upper", "upperKind"]}
+        },
+        {
+          "if": {"properties": {"kind": {"const": "exact"}}},
+          "then": {"required": ["version"]}
+        },
+        {
+          "if": {"properties": {"upperKind": {"const": "none"}}, "required": ["upperKind"]},
+          "then": {"properties": {"upper": {"type": "null"}}}
+        }
+      ]
+    },
+    "hasNotice": {
+      "properties": {
+        "predicate": {"const": "hasNotice"},
+        "object": {"type": "null"},
+        "value": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["title", "posted", "url", "attachments", "images"],
+          "properties": {
+            "title": {"type": "string", "minLength": 1},
+            "posted": {"$ref": "#/$defs/date"},
+            "board": {"type": "string"},
+            "url": {"type": "string", "pattern": "^https://"},
+            "attachments": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["name", "status"],
+                "properties": {
+                  "name": {"type": "string"},
+                  "status": {"enum": ["stored", "unavailable"]},
+                  "sha256": {"$ref": "#/$defs/sha256"},
+                  "size": {"type": "integer", "minimum": 1},
+                  "mediaType": {"type": "string"}
+                },
+                "if": {"properties": {"status": {"const": "stored"}}},
+                "then": {"required": ["sha256", "size", "mediaType"]},
+                "else": {"not": {"required": ["sha256"]}}
+              }
+            },
+            "images": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["status"],
+                "properties": {
+                  "alt": {"type": "string"},
+                  "status": {"enum": ["embedded", "stored", "unavailable"]},
+                  "sha256": {"$ref": "#/$defs/sha256"}
+                },
+                "if": {"properties": {"status": {"const": "stored"}}},
+                "then": {"required": ["sha256"]},
+                "else": {"not": {"required": ["sha256"]}}
+              }
+            }
+          }
+        }
+      }
+    },
+    "link": {
+      "properties": {
+        "predicate": {"enum": ["describes", "mentions", "hasWeakness", "hasAttackPattern", "replacedBy"]},
+        "object": {"$ref": "#/$defs/entityId"},
+        "value": {"type": "null"}
+      },
+      "allOf": [
+        {
+          "if": {"properties": {"predicate": {"enum": ["describes", "mentions", "replacedBy"]}}},
+          "then": {"properties": {"object": {"pattern": "^vuln:"}}}
+        },
+        {"if": {"properties": {"predicate": {"const": "hasWeakness"}}}, "then": {"properties": {"object": {"pattern": "^cwe:"}}}},
+        {"if": {"properties": {"predicate": {"const": "hasAttackPattern"}}}, "then": {"properties": {"object": {"pattern": "^capec:"}}}}
+      ]
+    },
+    "product_status": {
+      "properties": {
+        "predicate": {"const": "product_status"},
+        "value": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["unit", "product", "scheme", "closure", "closureAllowed", "intervals"],
+          "properties": {
+            "unit": {"type": "string", "minLength": 1},
+            "product": {"$ref": "#/$defs/productOrNull"},
+            "scheme": {"$ref": "#/$defs/scheme"},
+            "closure": {"enum": ["affected", "unaffected", "unknown"]},
+            "closureAllowed": {"type": "boolean"},
+            "unbounded": {"const": true},
+            "intervals": {"type": "array", "items": {"$ref": "#/$defs/interval"}},
+            "condition": {"type": "object"},
+            "platforms": {"type": "array", "items": {"type": "string"}},
+            "context": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["header", "text"],
+                "properties": {"header": {"type": "string"}, "text": {"type": "string"}}
+              }
+            },
+            "extra": {
+              "type": "object",
+              "additionalProperties": false,
+              "minProperties": 1,
+              "properties": {
+                "modules": {"type": "array"},
+                "programFiles": {"type": "array"},
+                "programRoutines": {"type": "array"},
+                "cpes": {"type": "array"},
+                "functions": {"type": "object"},
+                "last_known_affected_version_range": {"type": "string"}
+              }
+            }
+          },
+          "if": {"properties": {"closureAllowed": {"const": true}}},
+          "then": {
+            "properties": {
+              "intervals": {"minItems": 1, "items": {"properties": {"parseStatus": {"enum": ["ok", "skipped_git"]}}}},
+              "condition": false,
+              "platforms": false
+            }
+          }
+        }
+      }
+    },
+    "fixed_in": {
+      "properties": {
+        "predicate": {"const": "fixed_in"},
+        "value": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["product", "version", "raw"],
+          "properties": {
+            "unit": {"type": "string"},
+            "product": {"$ref": "#/$defs/productOrNull"},
+            "version": {"type": ["string", "null"]},
+            "raw": {"type": "string", "minLength": 1}
+          }
+        }
+      }
+    },
+    "informational": {
+      "properties": {
+        "predicate": {"const": "informational"},
+        "value": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["type", "product"],
+          "properties": {"type": {"enum": ["unmaintained", "unsound", "notice"]}, "product": {"$ref": "#/$defs/product"}}
+        }
+      }
+    },
+    "vex": {
+      "properties": {
+        "predicate": {"enum": ["affects", "doesNotAffect", "fixedIn", "underInvestigationFor"]},
+        "object": {"$ref": "#/$defs/entityId"},
+        "value": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["product"],
+          "properties": {
+            "product": {"$ref": "#/$defs/product"},
+            "version": {"type": "string"},
+            "justification": {"enum": ["component_not_present", "vulnerable_code_not_present", "vulnerable_code_not_in_execute_path", "vulnerable_code_cannot_be_controlled_by_adversary", "inline_mitigations_already_exist"]},
+            "statement": {"type": "string"}
+          }
+        }
+      }
+    },
+    "hasAssessment": {
+      "properties": {
+        "predicate": {"const": "hasAssessment"},
+        "object": {"type": "null"},
+        "value": {
+          "type": "object",
+          "required": ["kind"],
+          "oneOf": [
+            {
+              "additionalProperties": false,
+              "required": ["kind", "version", "vector"],
+              "properties": {
+                "kind": {"const": "cvss"},
+                "version": {"enum": ["2.0", "3.0", "3.1", "4.0"]},
+                "vector": {"type": "string", "minLength": 1},
+                "baseScore": {"$ref": "#/$defs/decimal"},
+                "baseSeverity": {"type": "string"}
+              }
+            },
+            {
+              "additionalProperties": false,
+              "required": ["kind", "score", "percentile", "modelVersion", "scoreDate"],
+              "properties": {
+                "kind": {"const": "epss"},
+                "score": {"$ref": "#/$defs/decimal"},
+                "percentile": {"$ref": "#/$defs/decimal"},
+                "modelVersion": {"type": "string"},
+                "scoreDate": {"$ref": "#/$defs/timestamp"}
+              }
+            },
+            {
+              "additionalProperties": false,
+              "required": ["kind", "content"],
+              "properties": {"kind": {"const": "ssvc"}, "content": {"type": "object"}}
+            },
+            {
+              "additionalProperties": false,
+              "required": ["kind", "catalog", "content"],
+              "properties": {"kind": {"const": "exploit_catalog"}, "catalog": {"const": "kev"}, "content": {"type": "object", "required": ["cveID", "dateAdded", "knownRansomwareCampaignUse"]}}
+            },
+            {
+              "additionalProperties": false,
+              "required": ["kind", "type", "content"],
+              "properties": {"kind": {"const": "vendor_rating"}, "type": {"type": "string", "minLength": 1}, "content": {}}
+            }
+          ]
+        }
+      }
+    },
+    "catalogEntry": {
+      "properties": {
+        "predicate": {"const": "catalogEntry"},
+        "object": {"type": "null"},
+        "value": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["type", "status", "name"],
+          "properties": {"type": {"enum": ["weakness", "category", "view", "attack_pattern"]}, "status": {"type": "string"}, "name": {"type": "string"}}
+        }
+      }
+    },
+    "withdrawn": {
+      "properties": {
+        "predicate": {"const": "withdrawn"},
+        "object": {"type": "null"},
+        "value": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["at", "reason"],
+          "properties": {"at": {"type": ["string", "null"]}, "reason": {"type": ["string", "null"]}}
+        }
+      }
+    },
+    "hasTag": {
+      "properties": {
+        "predicate": {"const": "hasTag"},
+        "object": {"type": "null"},
+        "value": {"type": "object", "additionalProperties": false, "required": ["tag"], "properties": {"tag": {"type": "string", "minLength": 1}}}
+      }
+    }
+  }
+}
