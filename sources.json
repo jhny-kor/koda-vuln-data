@@ -1,13 +1,12 @@
 {
   "formatVersion": 1,
   "measuredAt": "2026-12-23",
-  "status": "draft: koda-vuln-data 저장소에서 관리한다. 수집기는 커밋된 파일만 쓴다",
+  "status": "koda-vuln-data 저장소에서 관리한다. 수집기(collect.py)는 커밋된 파일만 쓴다",
   "http": {
     "userAgent": "vulnerability-data-collector",
     "timeoutSeconds": 60,
     "retries": 3,
-    "maxRedirects": 5,
-    "useProxy": false
+    "maxRedirects": 5
   },
   "sources": [
     {
@@ -15,14 +14,15 @@
       "publisher": "CVE Program",
       "stage": 1,
       "required": true,
-      "discover": "https://api.github.com/repos/CVEProject/cvelistV5/releases/latest",
+      "discover": "https://api.github.com/repos/CVEProject/cvelistV5/releases?per_page=10",
       "assetPattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}_all_CVEs_at_midnight\\.zip\\.zip$",
       "allow": [
-        {"host": "api.github.com", "pathPrefix": "/repos/CVEProject/cvelistV5/releases/"},
+        {"host": "api.github.com", "pathPrefix": "/repos/CVEProject/cvelistV5/releases"},
         {"host": "github.com", "pathPrefix": "/CVEProject/cvelistV5/releases/download/"},
         {"host": "release-assets.githubusercontent.com", "pathPrefix": "/github-production-release-asset/457006774/"}
       ],
       "integrity": "자산 digest(sha256)와 크기",
+      "outerPath": "^cves\\.zip$",
       "recordPath": "^cves/[0-9]{4}/[0-9]+xxx/CVE-[0-9]{4}-[0-9]{4,19}\\.json$",
       "ignoredPaths": ["cves/delta.json", "cves/deltaLog.json"],
       "monotonicSignal": "자산 이름의 날짜",
@@ -31,7 +31,7 @@
       "maxUnpackedBytes": 8000000000,
       "maxRecordBytes": 16777216,
       "freshness": {"basis": "dataDate", "maxAgeDays": 3},
-      "minIntervalHours": 24,
+      "minIntervalHours": 20,
       "baseline": {"records": 452778, "published": 433205, "rejected": 19573},
       "terms": {
         "status": "confirmed",
@@ -49,7 +49,8 @@
       "required": true,
       "url": "https://nvd.nist.gov/feeds/json/cve/2.0/nvdcve-2.0-{year}.json.gz",
       "meta": "https://nvd.nist.gov/feeds/json/cve/2.0/nvdcve-2.0-{year}.meta",
-      "years": {"first": 2002, "last": "현재 연도"},
+      "firstYear": 2002,
+      "newYearGraceUntil": "01-31",
       "allow": [{"host": "nvd.nist.gov", "pathPrefix": "/feeds/json/cve/2.0/"}],
       "integrity": ".meta를 앞뒤로 두 번 받아 같은지 보고, 압축을 푼 JSON의 sha256과 크기를 대조. totalResults = 목록 길이",
       "monotonicSignal": "연도별 .meta lastModifiedDate",
@@ -58,8 +59,7 @@
       "maxUnpackedBytes": 3000000000,
       "maxRecordBytes": 33554432,
       "freshness": {"basis": "dataDate", "maxAgeDays": 3},
-      "minIntervalHours": 24,
-      "requestBudgetPerDay": 200,
+      "minIntervalHours": 20,
       "baseline": {"records": 452934, "rejected": 19568},
       "terms": {
         "status": "confirmed",
@@ -78,11 +78,11 @@
       "url": "https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json",
       "allow": [{"host": "www.cisa.gov", "pathPrefix": "/sites/default/files/feeds/"}],
       "integrity": "count = 목록 길이, CVE ID 중복 없음, 발표 스키마의 필수 필드",
-      "monotonicSignal": "catalogVersion, dateReleased",
+      "monotonicSignal": "dateReleased",
       "dataDate": "dateReleased",
       "maxBytes": 33554432,
       "freshness": {"basis": "checkedAt", "maxAgeDays": 3},
-      "minIntervalHours": 24,
+      "minIntervalHours": 20,
       "baseline": {"records": 1863},
       "terms": {
         "status": "confirmed",
@@ -106,7 +106,7 @@
       "maxBytes": 33554432,
       "maxUnpackedBytes": 268435456,
       "freshness": {"basis": "dataDate", "maxAgeDays": 3},
-      "minIntervalHours": 24,
+      "minIntervalHours": 20,
       "baseline": {"records": 432111},
       "terms": {
         "status": "confirmed",
@@ -146,6 +146,9 @@
       "freshness": {"basis": "checkedAt", "maxAgeDays": 7},
       "minIntervalSeconds": 0.5,
       "recheckBodyDays": 30,
+      "recentDays": 90,
+      "maxMissing": 10,
+      "maxBodyFailed": 5,
       "baseline": {"B0000133": 2703, "B0000302": 179},
       "terms": {
         "status": "unconfirmed",
@@ -164,14 +167,15 @@
       "required": false,
       "url": "https://cwe.mitre.org/data/xml/cwec_latest.xml.zip",
       "allow": [{"host": "cwe.mitre.org", "pathPrefix": "/data/xml/"}],
+      "recordPath": "^cwec_v[0-9.]+\\.xml$",
       "integrity": "zip 안에 cwec_v<버전>.xml 하나, 파일 이름의 버전 = Weakness_Catalog Version, DTD·엔터티 선언 없음, CRC",
-      "monotonicSignal": "Version, Date",
+      "monotonicSignal": "Date",
       "dataDate": "Weakness_Catalog Date",
       "maxBytes": 33554432,
       "maxUnpackedBytes": 268435456,
       "freshness": {"basis": "checkedAt", "maxAgeDays": 30},
-      "minIntervalHours": 24,
-      "baseline": {"weaknesses": 985, "categories": 431, "views": 63, "version": "5.1"},
+      "minIntervalHours": 20,
+      "baseline": {"records": 985, "categories": 431, "views": 63},
       "terms": {
         "status": "confirmed",
         "license": "CWE Terms of Use",
@@ -197,7 +201,7 @@
       "maxBytes": 2000000000,
       "maxRecordBytes": 16777216,
       "freshness": {"basis": "dataDate", "maxAgeDays": 3},
-      "minIntervalHours": 24,
+      "minIntervalHours": 20,
       "baseline": {"records": 38829, "withdrawn": 1370},
       "terms": {
         "status": "confirmed",
@@ -225,7 +229,7 @@
       "maxUnpackedBytes": 1073741824,
       "maxRecordBytes": 16777216,
       "freshness": {"basis": "checkedAt", "maxAgeDays": 7},
-      "minIntervalHours": 24,
+      "minIntervalHours": 20,
       "baseline": {"records": 4999, "reviewed": 1373, "unreviewed": 3626},
       "terms": {
         "status": "confirmed",
@@ -252,7 +256,7 @@
       "maxBytes": 268435456,
       "maxRecordBytes": 1048576,
       "freshness": {"basis": "checkedAt", "maxAgeDays": 7},
-      "minIntervalHours": 24,
+      "minIntervalHours": 20,
       "baseline": {"records": 1689, "crates": 1669, "rust": 20, "informational": 551, "withdrawn": 27},
       "terms": {
         "status": "confirmed",
@@ -271,12 +275,12 @@
       "url": "https://capec.mitre.org/data/xml/capec_latest.xml",
       "allow": [{"host": "capec.mitre.org", "pathPrefix": "/data/xml/"}],
       "integrity": "끝까지 파싱, DTD·엔터티 선언 없음",
-      "monotonicSignal": "Version, Date",
+      "monotonicSignal": "Date",
       "dataDate": "Attack_Pattern_Catalog Date",
       "maxBytes": 67108864,
       "freshness": {"basis": "checkedAt", "maxAgeDays": 30},
-      "minIntervalHours": 24,
-      "baseline": {"attackPatterns": 615, "version": "3.9"},
+      "minIntervalHours": 20,
+      "baseline": {"records": 615},
       "terms": {
         "status": "confirmed",
         "license": "CAPEC Terms of Use",
