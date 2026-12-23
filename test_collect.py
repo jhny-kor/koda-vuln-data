@@ -566,7 +566,7 @@ class SmallSourcesTest(Base):
 
     def test_catalogs(self):
         xml = ('<?xml version="1.0" encoding="UTF-8"?>{}<Weakness_Catalog xmlns="http://cwe.mitre.org/cwe-8" Version="5.1" '
-               'Date="2026-12-16"><Weaknesses><Weakness ID="79"/><Weakness ID="{}"/></Weaknesses><Views><View ID="1"/></Views>'
+               'Date="2026-12-16"><Weaknesses><Weakness ID="79"/><Weakness ID="{}"/></Weaknesses><Groupings><Grouping ID="2"/></Groupings><Views><View ID="1"/></Views>'
                '</Weakness_Catalog>')
         item = source("cwe", baseline={"records": 2})
 
@@ -575,9 +575,10 @@ class SmallSourcesTest(Base):
             self.web.pages[item["url"]] = lambda: Response(body, "application/zip")
         serve(xml.format("", 80))
         self.assertTrue(self.run_source(item), self.errors)
-        self.assertEqual(self.run_state("cwe")["counts"], {"records": 2, "categories": 0, "views": 1})
+        self.assertEqual(self.run_state("cwe")["counts"], {"records": 2, "categories": 1, "views": 1})
         for text, name, message in ((xml.format("<!DOCTYPE x>", 80), "cwec_v5.1.xml", "DTD"),
                                     (xml.format("", 79), "cwec_v5.1.xml", "겹침"),
+                                    (xml.format("", 80).replace("Grouping", "Category"), "cwec_v5.1.xml", "요소가 없음"),
                                     (xml.format("", 80), "cwec_v5.0.xml", "Version"),
                                     (xml.format("", 80), "other.xml", "모르는 파일"),
                                     (xml.format("", 80)[:-5], "cwec_v5.1.xml", "ParseError"),

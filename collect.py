@@ -612,6 +612,7 @@ def catalog(raw: bytes, root_name: str, groups: dict[str, tuple[str, str]]) -> t
     counts = {}
     for key, (group, item) in groups.items():
         found = [element.attrib["ID"] for element in root.findall(f"{{*}}{group}/{{*}}{item}")]
+        need(found, f"{group}/{item} 요소가 없음(스키마가 바뀌었는지 확인)")
         need(len(set(found)) == len(found), f"{item} ID가 겹침")
         counts[key] = len(found)
     return root, counts
@@ -623,7 +624,7 @@ def cwe(context: Context) -> dict:
         names = split_paths(archive.namelist(), context.source)
         need(len(names) == 1, "zip 안에 XML이 하나가 아님")
         root, counts = catalog(archive.read(names[0]), "Weakness_Catalog", {
-            "records": ("Weaknesses", "Weakness"), "categories": ("Categories", "Category"), "views": ("Views", "View")})
+            "records": ("Weaknesses", "Weakness"), "categories": ("Groupings", "Grouping"), "views": ("Views", "View")})
     need(names[0] == f"cwec_v{root.attrib['Version']}.xml", "파일 이름과 Version이 다름")
     day = utc(root.attrib["Date"])
     return {"files": [path], "signal": {"signal": day}, "dataDate": day, "counts": counts}
