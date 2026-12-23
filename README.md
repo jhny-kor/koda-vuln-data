@@ -2,7 +2,7 @@
 
 KODA가 쓰는 취약점 자료의 수집·정제 설계와 자료 명세서입니다. 맥미니의 작업 폴더는 `~/Documents/security-data`이고, 받은 원본도 이 폴더에 저장하지만 git에는 올리지 않습니다.
 
-- 설계: [vulnerability-knowledge-design-ko.md](vulnerability-knowledge-design-ko.md) (초안 5.11)
+- 설계: [vulnerability-knowledge-design-ko.md](vulnerability-knowledge-design-ko.md) (초안 5.12)
 - 자료 명세서: [vulnerability-data-spec-ko.md](vulnerability-data-spec-ko.md). Tracker는 이 문서를 보고 구현합니다
 - 기계가 읽는 정의: [schema/knowledge.sql](schema/knowledge.sql), [schema/claim-value.schema.json](schema/claim-value.schema.json), [sources.json](sources.json)
 - 양자내성암호 적용 대상: [pqc-application-scope-ko.md](pqc-application-scope-ko.md)
@@ -16,7 +16,7 @@ KODA가 쓰는 취약점 자료의 수집·정제 설계와 자료 명세서입�
 python3 collect.py
 ```
 
-출처 10개를 차례로 받아 검사하고, 통과한 것만 `raw/`와 `state/`에 기록합니다. 처음에는 KISA 전체 페이지 때문에 약 35분, 다음부터는 바뀐 것만 받습니다. 20시간 안에 성공한 출처는 건너뜁니다.
+출처 12개를 차례로 받아 검사하고, 통과한 것만 `raw/`와 `state/`에 기록합니다. 처음에는 KISA 전체 페이지 때문에 약 35분, 다음부터는 바뀐 것만 받습니다. 20시간 안에 성공한 출처는 건너뜁니다.
 
 | 명령 | 하는 일 |
 |---|---|
@@ -37,7 +37,7 @@ python3 collect.py
 |------|------|------|
 | `kisa/` | 기존 수집기가 받은 KISA 공지 본문 추출본 | 있음(69MB). 새 수집기는 전체 페이지를 `raw/`에 따로 받음 |
 | `nvd/` `grype-db/` `tools/` `assets/` | 기존 수집기 저장본 | 없음 |
-| `sources.json` | 출처 10개의 주소, 검사, 첫 수집 기준 건수, 이용조건 | 있음 |
+| `sources.json` | 출처 12개의 주소, 검사, 첫 수집 기준 건수, 이용조건 | 있음 |
 | `schema/` | 테이블 정의와 주장 형식 | 있음 |
 | `raw/` | 받은 원본(내용 주소)과 git 작업 위치 | 있음. 설계서 6.1절 |
 | `state/` | 출처별 성공 기록, KISA 글별 상태, 실행 기록 | 있음. 설계서 6.1절 |
@@ -55,9 +55,10 @@ python3 collect.py
   | KEV | 1,863 | RustSec | 1,689 |
   | EPSS | 433,425 | CWE | 985 |
   | KISA(두 게시판) | 2,882 | CAPEC | 615 |
+  | Debian OVAL(12, 13) | 136,870 | Alpine secdb(3.22~3.25) | 45,518 |
 
   KISA는 사이트의 총 게시물 수와 같습니다. 첨부 106개는 이름만 기록했습니다.
-- **구현:** 수집기(1단계)는 구현했고 출처 10개를 모두 실제로 받았습니다. 받은 자료를 `knowledge.db`로 만드는 빌더(2~3단계)와 조회 명령은 아직 없습니다.
-- **정할 것:** KISA 첨부 받는 방법, KISA 이용조건 문의, 백업 위치(설계서 12절 9~11번).
+- **구현:** 수집기(1단계)는 구현했고 출처 12개를 모두 실제로 받았습니다. 받은 자료를 `knowledge.db`로 만드는 빌더(2~3단계)와 조회 명령은 아직 없습니다.
+- **정할 것:** KISA 첨부 받는 방법, KISA 이용조건 문의, 백업 위치, 배포판 패키지 목록을 받을지(설계서 12절 9~12번).
 - **환경:** 디스크 여유 약 45GB, Python SQLite 3.54.1(FTS5 trigram 사용 가능). `grype`는 설치돼 있지 않습니다.
 - **git에 올리지 않는 것:** 받은 원본 전체(`.gitignore`). KISA는 이용조건을 확인하지 못해 본문을 다시 배포하지 않습니다.
