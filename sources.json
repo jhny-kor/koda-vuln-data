@@ -144,6 +144,7 @@
       "maxBytes": 8388608,
       "maxAttachmentBytes": 104857600,
       "freshness": {"basis": "checkedAt", "maxAgeDays": 7},
+      "minIntervalHours": 20,
       "minIntervalSeconds": 0.5,
       "recheckBodyDays": 30,
       "recentDays": 90,

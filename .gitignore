@@ -10,4 +10,5 @@
 .collector.lock
 *.part
 .DS_Store
+__pycache__/
 .omc/

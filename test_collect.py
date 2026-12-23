@@ -1,0 +1,939 @@
+"""수집기 시험. python3 -m unittest -v  (네트워크를 쓰지 않는다)"""
+import contextlib
+import gzip
+import hashlib
+import io
+import json
+import os
+import shutil
+import subprocess
+import tempfile
+import unittest
+import urllib.error
+import zipfile
+from datetime import UTC, datetime, timedelta
+from email.message import Message
+from pathlib import Path
+from unittest import mock
+
+import collect
+
+CONFIG = json.loads((collect.ROOT / "sources.json").read_text(encoding="utf-8"))
+HTTP = CONFIG["http"]
+NOW = datetime(2026, 12, 23, 15, 0, tzinfo=UTC)
+KEV_URL = next(s for s in CONFIG["sources"] if s["id"] == "kev")["url"]
+
+
+def source(name, **changes):
+    return json.loads(json.dumps(next(item for item in CONFIG["sources"] if item["id"] == name))) | changes
+
+
+def sha(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+class Response(io.BytesIO):
+    def __init__(self, body, kind="application/json", status=200, **headers):
+        super().__init__(body)
+        self.status, self.headers = status, Message()
+        self.headers["Content-Type"] = kind
+        for key, value in ({"Content-Length": str(len(body))} | headers).items():
+            del self.headers[key.replace("_", "-")]
+            self.headers[key.replace("_", "-")] = value
+
+
+class Web:
+    """주소별 응답. 값은 Response를 만드는 함수, (코드, Location), 또는 그 목록(차례로 씀)."""
+
+    def __init__(self):
+        self.pages, self.requests = {}, []
+
+    def open(self, request, timeout):
+        url = request.full_url
+        self.requests.append(url)
+        answer = self.pages.get(url, (404, None))
+        if isinstance(answer, list):
+            answer = answer.pop(0) if len(answer) > 1 else answer[0]
+        if isinstance(answer, tuple):
+            headers = Message()
+            if answer[1]:
+                headers["Location"] = answer[1]
+            raise urllib.error.HTTPError(url, answer[0], "x", headers, io.BytesIO())
+        return answer()
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.root, self.web = Path(folder.name), Web()
+        self.store = collect.Store(self.root)
+        with self.store.lock():
+            pass
+        self.store.tmp.mkdir()
+        for patch in (mock.patch.object(collect, "OPENER", self.web), mock.patch("time.sleep"),
+                      mock.patch.object(collect, "WORKERS", 1)):
+            patch.start()
+            self.addCleanup(patch.stop)
+        self.now, self.errors = NOW, ""
+
+    def run_source(self, item, *, accepted=None, rebaseline=(), force=True, legacy=None, clean=True):
+        out, err = io.StringIO(), io.StringIO()
+        with self.store.lock(), contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            ok = collect.collect_one(self.store, item, CONFIG, "c" * 40, accepted or {}, list(rebaseline),
+                                     force=force, now=self.now, legacy=legacy)
+            if clean:
+                self.store.clean()
+        self.output, self.errors = out.getvalue(), err.getvalue()
+        return ok
+
+    def run_state(self, name):
+        return self.store.read(name)["runs"][-1]
+
+    def objects(self):
+        return {path.name for path in (self.root / "raw/objects").glob("*/*")}
+
+    def assertFails(self, item, text, **options):
+        before = {path.name: path.read_bytes() for path in (self.root / "state").glob("*.json")}
+        self.assertFalse(self.run_source(item, **options), self.output)
+        self.assertIn(text, self.errors)
+        after = {path.name: path.read_bytes() for path in (self.root / "state").glob("*.json")}
+        if item["id"] != "kisa":
+            self.assertEqual(before, after, "실패한 실행이 상태를 바꿈")
+
+
+# ── 공통 받기 ─────────────────────────────────────────────────────────────
+
+class FetchTest(Base):
+    def context(self, name="kev"):
+        return collect.Context(self.store, source(name), HTTP, NOW)
+
+    def test_allowed(self):
+        item = source("kev")
+        good = "https://www.cisa.gov/sites/default/files/feeds/x.json"
+        self.assertTrue(collect.allowed(good, item))
+        for bad in ("http://www.cisa.gov/sites/default/files/feeds/x.json",
+                    "https://www.cisa.gov.evil.example/sites/default/files/feeds/x.json",
+                    "https://user@www.cisa.gov/sites/default/files/feeds/x.json",
+                    "https://www.cisa.gov:8443/sites/default/files/feeds/x.json",
+                    "https://www.cisa.gov:x/sites/default/files/feeds/x.json",
+                    "https://www.cisa.gov/sites/default/files/feeds/../../../secret",
+                    "https://www.cisa.gov/sites/default/files/feeds/%2e%2e/secret",
+                    "https://www.cisa.gov/sites/default/files/feeds/..\\secret",
+                    "https://www.cisa.gov/other", "file:///etc/passwd", ""):
+            self.assertFalse(collect.allowed(bad, item), bad)
+
+    def test_redirect_is_checked_each_time(self):
+        self.web.pages[KEV_URL] = (302, "https://evil.example/kev.json")
+        self.web.pages["https://evil.example/kev.json"] = lambda: Response(b"{}")
+        with self.assertRaisesRegex(collect.Fail, "허용되지 않은 주소"):
+            self.context().fetch(KEV_URL, "x")
+        self.assertEqual(self.web.requests, [KEV_URL])
+
+    def test_redirect_chain_hides_query(self):
+        self.web.pages[KEV_URL] = (302, "/sites/default/files/feeds/b.json?sig=secret")
+        self.web.pages["https://www.cisa.gov/sites/default/files/feeds/b.json?sig=secret"] = lambda: Response(b"{}")
+        context = self.context()
+        info = context.received[context.fetch(KEV_URL, "x")]
+        self.assertEqual(info["chain"], [KEV_URL, "https://www.cisa.gov/sites/default/files/feeds/b.json"])
+
+    def test_redirect_loop(self):
+        self.web.pages[KEV_URL] = (302, KEV_URL)
+        with self.assertRaisesRegex(collect.Fail, "리다이렉트가 너무 많음"):
+            self.context().fetch(KEV_URL, "x")
+
+    def test_retries_transport_errors_only(self):
+        self.web.pages[KEV_URL] = [lambda: Response(b"cut", Content_Length="9"), (503, None), lambda: Response(b"whole")]
+        self.assertEqual(self.context().fetch(KEV_URL, "x").read_bytes(), b"whole")
+        self.web.requests.clear()
+        self.web.pages[KEV_URL] = (403, None)
+        with self.assertRaisesRegex(collect.Fail, "HTTP 403"):
+            self.context().fetch(KEV_URL, "x")
+        self.assertEqual(len(self.web.requests), 1)
+
+    def test_bad_responses_are_not_saved(self):
+        for answer, text in ((lambda: Response(b"cut", Content_Length="9"), "잘린 응답"),
+                             (lambda: Response(b""), "잘린 응답"),
+                             (lambda: Response(b"<html>", "text/html"), "예상하지 않은 형식"),
+                             (lambda: Response(b"x" * 99), "크기 상한"),
+                             (lambda: Response(b"x", Content_Encoding="gzip"), "Content-Encoding")):
+            self.web.pages[KEV_URL] = answer
+            with self.assertRaisesRegex(collect.Fail, text):
+                self.context().fetch(KEV_URL, "x", limit=50)
+            self.assertEqual(list(self.store.tmp.iterdir()), [])
+
+    def test_ignores_proxy_and_sends_no_credentials(self):
+        with mock.patch.dict(os.environ, {"https_proxy": "http://127.0.0.1:9"}):
+            opener = collect.urllib.request.build_opener(collect.urllib.request.ProxyHandler({}), collect.NoRedirect())
+        self.assertFalse([h for h in opener.handlers if getattr(h, "proxies", None)])
+        seen = []
+        self.web.open = lambda request, timeout: seen.append(request) or Response(b"{}")
+        self.context().fetch(KEV_URL, "x")
+        self.assertEqual({key.lower() for key in seen[0].headers}, {"user-agent", "accept-encoding"})
+
+
+# ── 상태, 단조 검사, 정리 ─────────────────────────────────────────────────
+
+def kev_body(ids, day="2026-12-22"):
+    fields = dict.fromkeys(collect.KEV_FIELDS, "x")
+    return json.dumps({"catalogVersion": day.replace("-", "."), "dateReleased": f"{day}T17:44:22.387Z", "count": len(ids),
+                       "vulnerabilities": [fields | {"cveID": f"CVE-2021-{number}"} for number in ids]}).encode()
+
+
+class StateTest(Base):
+    def setUp(self):
+        super().setUp()
+        self.item = source("kev", baseline={"records": 3})
+
+    def serve(self, *arguments):
+        body = kev_body(*arguments)
+        self.web.pages[KEV_URL] = lambda: Response(body)
+        return sha(body)
+
+    def test_first_run_and_unchanged(self):
+        digest = self.serve([1000, 1001, 1002])
+        self.assertTrue(self.run_source(self.item), self.errors)
+        run = self.run_state("kev")
+        self.assertEqual((run["counts"], run["dataDate"], run["files"][0]["sha256"]),
+                         ({"records": 3}, "2026-12-22T17:44:22+00:00", digest))
+        self.now += timedelta(days=1)
+        self.assertTrue(self.run_source(self.item))
+        state = self.store.read("kev")
+        self.assertEqual((len(state["runs"]), state["runs"][0]["checkedAt"], state["runs"][0]["files"]),
+                         (1, "2026-12-24T15:00:00+00:00", run["files"]))
+
+    def test_first_run_baseline_is_per_source(self):
+        self.store.write("nvd", {"runs": [{"files": [], "ids": None}], "max": {}})     # 다른 출처는 이미 성공함
+        self.serve([1000, 1001])
+        self.assertFails(self.item, "첫 수집 기준보다 적음")
+
+    def test_skip_interval(self):
+        self.serve([1000, 1001, 1002])
+        self.run_source(self.item)
+        self.now += timedelta(hours=19)
+        self.web.requests.clear()
+        self.assertTrue(self.run_source(self.item, force=False))
+        self.assertEqual(self.web.requests, [])
+        for path in (self.root / "raw/objects").glob("*/*"):       # 원본을 잃었으면 간격과 상관없이 받는다
+            path.unlink()
+        self.assertTrue(self.run_source(self.item, force=False))
+        self.assertEqual(self.web.requests, [KEV_URL])
+        self.now += timedelta(hours=20)
+        self.run_source(self.item, force=False)
+        self.assertEqual(len(self.web.requests), 2)
+
+    def test_removed_id_needs_record_and_then_keeps_passing(self):
+        self.serve([1000, 1001, 1002])
+        self.run_source(self.item)
+        self.serve([1000, 1001, 1003], "2026-12-23")
+        self.assertFails(self.item, "사라진 ID 1건: CVE-2021-1002")
+        self.assertEqual(len(list((self.root / "raw/quarantine/kev").glob("*/*"))), 1)
+        accepted = {"kev": {"id_removed": {"CVE-2021-1002"}}}
+        self.assertTrue(self.run_source(self.item, accepted=accepted), self.errors)
+        self.serve([1000, 1001, 1003, 1004], "2026-12-24")
+        self.assertTrue(self.run_source(self.item, accepted=accepted), self.errors)
+        self.serve([1000, 1001, 1004], "2026-12-25")
+        self.assertFails(self.item, "CVE-2021-1003", accepted=accepted)
+
+    def test_signal_going_back_and_rebaseline(self):
+        self.serve([1000, 1001, 1002], "2026-12-22")
+        self.run_source(self.item)
+        self.serve([1000, 1001, 1002], "2026-12-20")
+        self.assertFails(self.item, "과거로 돌아감")
+        entry = {"source": "kev", "key": "signal", "from": "2026-12-22T17:44:22+00:00", "to": "2026-12-01T00:00:00+00:00"}
+        self.assertTrue(self.run_source(self.item, rebaseline=[entry]), self.errors)
+        self.serve([1000, 1001, 1002], "2026-12-19")
+        self.assertFails(self.item, "과거로 돌아감", rebaseline=[entry])   # 기준 재설정은 한 번만 듣는다
+
+    def test_lost_or_broken_state(self):
+        self.serve([1000, 1001, 1002])
+        self.run_source(self.item)
+        path = self.root / "state/kev.json"
+        good = path.read_text()
+        for broken in ("{", "[]", '{"formatVersion": 2}', '{"formatVersion": 1, "runs": []}'):
+            path.write_text(broken)
+            self.assertFails(self.item, "state/kev.json", clean=False)
+            with self.assertRaises(collect.Fail):       # 하나라도 읽지 못하면 아무것도 지우지 않는다
+                self.store.clean()
+            other = SmallSourcesTest.epss(self, "#model_version:v1,score_date:2026-12-22T00:00:00Z\ncve,epss,percentile\nCVE-1999-0001,0.1,0.2\n")
+            self.assertTrue(self.run_source(other, clean=False), "다른 출처까지 실패함")
+            self.serve([1000, 1001, 1002])
+        path.write_text(good)
+        ids = self.store.object(self.run_state("kev")["ids"])
+        ids.chmod(0o644)
+        ids.write_text("CVE-1\t\n")
+        self.serve([1000, 1001], "2026-12-23")
+        self.assertFails(self.item, "이전보다 건수가 적음")
+        self.serve([1000, 1001, 1002], "2026-12-23")
+        self.assertTrue(self.run_source(self.item), self.errors)
+        self.assertIn("ID 목록이 손상", self.output)
+
+    def test_clean_keeps_three_runs_and_unknown_objects(self):
+        digests = []
+        for day in range(20, 25):
+            digests.append(self.serve([1000, 1001, 1002, day + 2000], f"2026-12-{day}"))
+            self.run_source(self.item, accepted={"kev": {"id_removed": {f"CVE-2021-{n}" for n in range(2020, 2030)}}},
+                            clean=day != 20)
+        self.assertEqual(len(self.store.read("kev")["runs"]), 3)
+        self.assertEqual({d for d in digests if d in self.objects()}, set(digests[-3:]))
+        stray = self.root / "raw/objects/ab" / ("ab" + "0" * 62)
+        stray.parent.mkdir(exist_ok=True)
+        stray.write_text("모르는 파일")
+        (self.root / "build").mkdir()                       # 빌드가 있으면 아무것도 지우지 않는다
+        self.serve([1000, 1001, 1002, 2025], "2026-12-25")
+        self.run_source(self.item, accepted={"kev": {"id_removed": {"CVE-2021-2024"}}})
+        self.assertIn(digests[2], self.objects())
+        (self.root / "build").rmdir()
+        with self.store.lock():
+            self.store.clean()
+        self.assertNotIn(digests[2], self.objects())
+        self.assertTrue(stray.exists())
+
+    def test_damaged_original_is_found_and_replaced(self):
+        digest = self.serve([1000, 1001, 1002])
+        self.run_source(self.item)
+        path = self.store.object(digest)
+        path.chmod(0o644)
+        path.write_bytes(path.read_bytes()[:-1] + b" ")
+        with self.store.lock(), contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(collect.verify(self.store), 1)
+        self.assertEqual(self.store.read("scrub")["bad"], [digest])
+        self.assertFalse(path.exists())
+        self.assertTrue(self.run_source(self.item, force=False))
+        with self.store.lock(), contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(collect.verify(self.store), 0)
+
+    def test_put_replaces_damaged_copy(self):
+        digest = self.serve([1000, 1001, 1002])
+        self.run_source(self.item)
+        self.store.object(digest).chmod(0o644)
+        self.store.object(digest).write_bytes(b"broken")
+        self.assertTrue(self.run_source(self.item))
+        self.assertTrue(self.store.good(digest))
+
+    def test_quarantine_keeps_two(self):
+        self.serve([1000])
+        for _ in range(4):
+            self.assertFails(self.item, "첫 수집 기준")
+        self.assertEqual(len(list((self.root / "raw/quarantine/kev").iterdir())), 2)
+
+    def test_lock(self):
+        with self.store.lock(), self.assertRaisesRegex(collect.Fail, "실행 중"), collect.Store(self.root).lock():
+            pass
+
+    def test_status(self):
+        self.serve([1000, 1001, 1002])
+        self.run_source(self.item)
+        for days, code, text in ((1, 0, "정상"), (4, 1, "오래됨")):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                self.assertEqual(collect.status(self.store, [self.item], NOW + timedelta(days=days)), code)
+            self.assertIn(text, out.getvalue())
+
+
+class CurationTest(Base):
+    def write(self, name, data):
+        (self.root / "curation").mkdir(exist_ok=True)
+        (self.root / "curation" / name).write_text(json.dumps(data))
+
+    def test_load(self):
+        self.assertEqual(collect.load_curation(self.root), ({}, []))
+        common = {"reason": "r", "url": "u", "by": "b", "date": "2026-12-23"}
+        self.write("overrides.json", [{"source": "kev", "check": "id_removed", "ids": ["CVE-2022-28958"]} | common,
+                                      {"source": "ghsa", "check": "quarantine_ratio", "input": "0" * 64} | common])
+        self.assertEqual(collect.load_curation(self.root)[0], {"kev": {"id_removed": {"CVE-2022-28958"}}})
+        for bad in ({"source": "kev", "check": "id_removed", "ids": ["x"]}, {"source": "kev", "check": "typo", "ids": ["x"]} | common,
+                    {"source": "kev", "check": "id_removed", "ids": []} | common,
+                    {"source": "kev", "check": "id_removed", "ids": "CVE-1"} | common):
+            self.write("overrides.json", [bad])
+            with self.assertRaises(collect.Fail):
+                collect.load_curation(self.root)
+
+    def test_uncommitted_config_is_refused(self):
+        run = lambda *a: subprocess.run(["git", "-C", self.root, "-c", "user.name=t", "-c", "user.email=t@example.com", *a],
+                                        check=True, capture_output=True, text=True).stdout
+        run("init", "-q")
+        (self.root / "sources.json").write_text("{}")
+        run("add", ".")
+        run("commit", "-qm", "x")
+        self.assertEqual(collect.committed(self.root), run("rev-parse", "HEAD").strip())
+        (self.root / "sources.json").write_text('{"a": 1}')
+        with self.assertRaisesRegex(collect.Fail, "커밋하지 않은"):
+            collect.committed(self.root)
+
+
+# ── 출처별 검사 ───────────────────────────────────────────────────────────
+
+def zipped(files):
+    out = io.BytesIO()
+    with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as archive:
+        for name, data in files:
+            archive.writestr(name, data)
+    return out.getvalue()
+
+
+class CvelistTest(Base):
+    def setUp(self):
+        super().setUp()
+        self.item = source("cvelist", baseline={"records": 2})
+        self.members = {self.path(n): self.record(n) for n in ("CVE-2021-44228", "CVE-2020-0001")}
+
+    path = staticmethod(lambda cve: f"cves/{cve[4:8]}/{cve[9:-3]}xxx/{cve}.json")
+
+    @staticmethod
+    def record(cve, state="PUBLISHED", updated="2026-01-02T00:00:00.000Z"):
+        return json.dumps({"dataType": "CVE_RECORD", "cveMetadata": {"cveId": cve, "state": state, "dateUpdated": updated},
+                           "containers": {"cna": {}}})
+
+    def serve(self, day="2026-12-23", outer=None, digest=None):
+        inner = zipped([("cves/", ""), ("cves/delta.json", "[]"), *self.members.items()])
+        body = zipped(outer or [("cves.zip", inner)])
+        name = f"{day}_all_CVEs_at_midnight.zip.zip"
+        url = f"https://github.com/CVEProject/cvelistV5/releases/download/x/{name}"
+        real = "https://release-assets.githubusercontent.com/github-production-release-asset/457006774/a?sig=1"
+        release = {"draft": False, "prerelease": False, "assets": [
+            {"name": name, "digest": digest or "sha256:" + sha(body), "size": len(body), "browser_download_url": url}]}
+        listing = json.dumps([{"draft": False, "prerelease": False, "assets": []}, release]).encode()
+        self.web.pages = {self.item["discover"]: lambda: Response(listing), url: (302, real),
+                          real: lambda: Response(body, "application/octet-stream")}
+
+    def test_ok_and_reuse(self):
+        self.members[self.path("CVE-2020-0002")] = self.record("CVE-2020-0002", "REJECTED")
+        self.serve()
+        self.assertTrue(self.run_source(self.item), self.errors)
+        self.assertEqual(self.run_state("cvelist")["counts"], {"records": 3, "published": 2, "rejected": 1})
+        self.web.requests.clear()
+        self.assertTrue(self.run_source(self.item), self.errors)
+        self.assertEqual(self.web.requests, [self.item["discover"]])        # 같은 자산은 다시 받지 않는다
+
+    def test_rejects(self):
+        self.serve(digest="sha256:" + "0" * 64)
+        self.assertFails(self.item, "digest나 크기가 다름")
+        self.serve(outer=[("cves.zip", b"x"), ("extra.txt", b"x")])
+        self.assertFails(self.item, "모르는 파일")
+        for path, data, text in (("cves/readme.txt", "x", "모르는 파일"),
+                                 (self.path("CVE-2020-0009"), self.record("CVE-2020-0008"), "레코드 형식이 다름"),
+                                 (self.path("CVE-2020-0009"), "{", "JSONDecodeError")):
+            self.members[path] = data
+            self.serve()
+            self.assertFails(self.item, text)
+            del self.members[path]
+
+    def test_lost_id_and_older_update(self):
+        self.serve()
+        self.run_source(self.item)
+        self.members[self.path("CVE-2020-0001")] = self.record("CVE-2020-0001", updated="2025-01-01T00:00:00Z")
+        self.serve("2026-12-24")
+        self.assertTrue(self.run_source(self.item), self.errors)
+        self.assertIn("이른 레코드 1건: CVE-2020-0001", self.output)
+        self.members[self.path("CVE-2020-0003")] = self.record("CVE-2020-0003")
+        del self.members[self.path("CVE-2020-0001")]
+        self.serve("2026-12-25")
+        self.assertFails(self.item, "사라진 ID 1건: CVE-2020-0001")
+
+    def test_older_baseline(self):
+        self.serve("2026-12-23")
+        self.run_source(self.item)
+        self.serve("2026-12-22")
+        self.assertFails(self.item, "과거로 돌아감")
+
+
+class NvdTest(Base):
+    def setUp(self):
+        super().setUp()
+        self.item = source("nvd", firstYear=2025, baseline={"records": 2})
+        self.web.pages.clear()
+
+    def feed(self, year, ids, at="2026-12-23T03:00:44-05:00", total=None, change=lambda text: text, meta_sha=None):
+        items = [{"cve": {"id": cve, "lastModified": "2026-12-01T00:00:00.000", "vulnStatus": "Analyzed",
+                          "text": '한글 "vulnerabilities" : [ ] }'}} for cve in ids]
+        raw = change(json.dumps({"resultsPerPage": 1, "totalResults": len(ids) if total is None else total, "format": "NVD_CVE",
+                                 "version": "2.0", "vulnerabilities": items}, ensure_ascii=False, indent=1)).encode()
+        url = self.item["url"].format(year=year)
+        meta = f"lastModifiedDate:{at}\r\nsize:{len(raw)}\r\nsha256:{(meta_sha or sha(raw)).upper()}\r\n".encode()
+        self.web.pages[url] = lambda: Response(gzip.compress(raw), "application/x-gzip")
+        self.web.pages[self.item["meta"].format(year=year)] = lambda: Response(meta, "text/plain")
+        return url
+
+    def test_ok_and_only_changed_year_is_fetched(self):
+        old, new = self.feed(2025, ["CVE-2025-0001"]), self.feed(2026, ["CVE-2026-0001", "CVE-2026-0002"])
+        self.assertTrue(self.run_source(self.item), self.errors)
+        self.assertEqual(self.run_state("nvd")["counts"]["records"], 3)
+        self.web.requests.clear()
+        self.feed(2026, ["CVE-2026-0001", "CVE-2026-0002", "CVE-2026-0003"], "2026-12-24T03:00:00-05:00")
+        self.assertTrue(self.run_source(self.item), self.errors)
+        self.assertIn(new, self.web.requests)
+        self.assertNotIn(old, self.web.requests)
+        self.assertEqual(self.run_state("nvd")["counts"]["records"], 4)
+
+    def test_large_feed_crosses_chunks(self):
+        self.feed(2025, ["CVE-2025-0001"])
+        ids = [f"CVE-2026-{number}" for number in range(1000, 3000)]
+        self.feed(2026, ids)
+        with mock.patch.object(collect, "CHUNK", 257):
+            self.assertTrue(self.run_source(self.item), self.errors)
+        self.assertEqual(self.run_state("nvd")["counts"]["records"], 2001)
+
+    def test_rejects(self):
+        self.feed(2025, ["CVE-2025-0001"])
+        good = ["CVE-2026-0001", "CVE-2026-0002"]
+        for options, text in (({"meta_sha": "0" * 64}, "sha256·크기와 다름"), ({"total": 3}, "totalResults"),
+                              ({"ids": ["CVE-2025-0009", "CVE-2026-0002"]}, "2026년 피드에 CVE-2025-0009"),
+                              ({"ids": ["CVE-2026-0002"] * 2}, "겹침"),
+                              ({"change": lambda t: t[:-9]}, ""), ({"change": lambda t: t + "x"}, ""),
+                              ({"change": lambda t: t.replace("},\n  {", "}\n  {")}, "목록 형식"),
+                              ({"change": lambda t: t.replace('"vulnerabilities": [', '"other": [')}, "")):
+            self.feed(2026, **({"ids": good} | options))
+            self.assertFails(self.item, text)
+
+    def test_changed_while_downloading(self):
+        self.feed(2025, ["CVE-2025-0001"])
+        self.feed(2026, ["CVE-2026-0001"])
+        meta = self.item["meta"].format(year=2026)
+        before = self.web.pages[meta]
+        self.feed(2026, ["CVE-2026-0001", "CVE-2026-0002"], "2026-12-23T04:00:00-05:00")
+        self.web.pages[meta] = [before, self.web.pages[meta]]
+        self.assertTrue(self.run_source(self.item), self.errors)
+        self.assertEqual(self.run_state("nvd")["counts"]["records"], 3)
+
+    def test_new_year(self):
+        self.feed(2025, ["CVE-2025-0001"])
+        self.feed(2026, ["CVE-2026-0001"])
+        self.now = datetime(2027, 1, 1, 0, 5, tzinfo=UTC)
+        self.assertTrue(self.run_source(self.item), self.errors)
+        self.assertIn("2027년 피드가 아직 없음", self.output)
+        self.now = datetime(2027, 2, 1, tzinfo=UTC)
+        self.assertFails(self.item, "HTTP 404")
+        self.now = datetime(2027, 1, 20, tzinfo=UTC)
+        self.feed(2027, ["CVE-2027-0001"], "2027-01-20T00:00:00-05:00")
+        self.assertTrue(self.run_source(self.item), self.errors)
+        for url in (self.item["url"], self.item["meta"]):
+            del self.web.pages[url.format(year=2027)]
+        self.assertFails(self.item, "HTTP 404")             # 한 번 받은 해가 사라지면 1월이라도 실패
+        self.feed(2027, ["CVE-2027-0001"], "2027-01-20T00:00:00-05:00")
+        del self.web.pages[self.item["meta"].format(year=2025)]
+        self.assertFails(self.item, "HTTP 404")
+
+    def test_first_run_is_compared_with_cvelist(self):
+        listing = self.store.temp()
+        listing.write_text("".join(f"CVE-2026-{n}\t\n" for n in range(1000, 1300)))
+        digest = collect.file_sha(listing)
+        self.store.put(listing, digest)
+        self.store.write("cvelist", {"runs": [{"files": [], "ids": digest}], "max": {}})
+        self.feed(2025, ["CVE-2025-0001"])
+        self.feed(2026, [f"CVE-2026-{n}" for n in range(1000, 1298)])
+        self.assertFails(self.item, "cvelist와 NVD의 CVE가 3건 다름")
+        self.feed(2026, [f"CVE-2026-{n}" for n in range(1000, 1300)])
+        self.assertTrue(self.run_source(self.item), self.errors)
+
+
+class SmallSourcesTest(Base):
+    def test_kev_rejects(self):
+        item = source("kev", baseline={"records": 1})
+        for change, text in ((lambda d: d.update(count=5), "count 5"),
+                             (lambda d: d["vulnerabilities"][0].pop("product"), "KeyError"),
+                             (lambda d: d["vulnerabilities"][0].update(cveID="CVE-1"), "필수 필드"),
+                             (lambda d: d["vulnerabilities"][1].update(cveID="CVE-2021-1000"), "겹침"),
+                             (lambda d: d.pop("dateReleased"), "KeyError")):
+            data = json.loads(kev_body([1000, 1001]))
+            change(data)
+            self.web.pages[KEV_URL] = lambda data=data: Response(json.dumps(data).encode())
+            self.assertFails(item, text)
+
+    def epss(self, text, day="2026-12-22"):
+        item = source("epss", baseline={"records": 1})
+        self.web.pages = {item["url"]: (302, f"epss_scores-{day}.csv.gz"),
+                          f"https://epss.empiricalsecurity.com/epss_scores-{day}.csv.gz":
+                              lambda: Response(gzip.compress(text.encode()), "binary/octet-stream")}
+        return item
+
+    def test_epss(self):
+        head = "#model_version:v2026.06.15,score_date:2026-12-22T12:00:22Z\ncve,epss,percentile\n"
+        self.assertTrue(self.run_source(self.epss(head + "CVE-1999-0001,0.04753,0.92332\n")), self.errors)
+        self.assertEqual(self.run_state("epss")["dataDate"], "2026-12-22T12:00:22+00:00")
+        self.assertFails(self.epss(head + "CVE-1999-0001,0.1,0.2\n", "2026-12-23"), "날짜와 score_date")
+        for row, text in (("CVE-1999-0001,1.5,0.2", "범위 밖"), ("CVE-1999-0001,nan,0.2", "범위 밖"),
+                          ("CVE-1999-0001,0.1", "ValueError"), ("CVE-1999-0001,0.1,0.2\nCVE-1999-0001,0.1,0.2", "겹침")):
+            self.assertFails(self.epss(head + row + "\n"), text)
+        self.assertFails(self.epss(head.replace("epss,p", "p,epss")), "머리줄")
+
+    def test_ratio_drop(self):
+        head = "#model_version:v1,score_date:2026-12-{}T00:00:00Z\ncve,epss,percentile\n"
+        rows = lambda count: "".join(f"CVE-2020-{n},0.1,0.2\n" for n in range(10000, 10000 + count))
+        self.assertTrue(self.run_source(self.epss(head.format(20) + rows(1000), "2026-12-20")), self.errors)
+        self.assertTrue(self.run_source(self.epss(head.format(21) + rows(996), "2026-12-21")), self.errors)
+        self.assertFails(self.epss(head.format(22) + rows(992), "2026-12-22"), "건수 급감")     # 조금씩 줄어도 최고 기록과 비교
+
+    def test_catalogs(self):
+        xml = ('<?xml version="1.0" encoding="UTF-8"?>{}<Weakness_Catalog xmlns="http://cwe.mitre.org/cwe-8" Version="5.1" '
+               'Date="2026-12-16"><Weaknesses><Weakness ID="79"/><Weakness ID="{}"/></Weaknesses><Views><View ID="1"/></Views>'
+               '</Weakness_Catalog>')
+        item = source("cwe", baseline={"records": 2})
+
+        def serve(text, name="cwec_v5.1.xml"):
+            body = zipped([(name, text)])
+            self.web.pages[item["url"]] = lambda: Response(body, "application/zip")
+        serve(xml.format("", 80))
+        self.assertTrue(self.run_source(item), self.errors)
+        self.assertEqual(self.run_state("cwe")["counts"], {"records": 2, "categories": 0, "views": 1})
+        for text, name, message in ((xml.format("<!DOCTYPE x>", 80), "cwec_v5.1.xml", "DTD"),
+                                    (xml.format("", 79), "cwec_v5.1.xml", "겹침"),
+                                    (xml.format("", 80), "cwec_v5.0.xml", "Version"),
+                                    (xml.format("", 80), "other.xml", "모르는 파일"),
+                                    (xml.format("", 80)[:-5], "cwec_v5.1.xml", "ParseError"),
+                                    (xml.format("", 80).encode("utf-16"), "cwec_v5.1.xml", "UnicodeDecodeError")):
+            serve(text, name)
+            self.assertFails(item, message)
+        capec = source("capec", baseline={"records": 1})
+        body = (b'<Attack_Pattern_Catalog xmlns="http://capec.mitre.org/capec-3" Date="2023-01-24"><Attack_Patterns>'
+                b'<Attack_Pattern ID="1"/></Attack_Patterns></Attack_Pattern_Catalog>')
+        self.web.pages[capec["url"]] = lambda: Response(body, "text/xml")
+        self.assertTrue(self.run_source(capec), self.errors)
+
+    def test_go(self):
+        item = source("go", baseline={"records": 2})
+        body = lambda ident, status: json.dumps({"id": ident, "modified": "2026-01-01T00:00:00Z",
+                                                 "database_specific": {"review_status": status}})
+
+        def serve(index_ids, extra=()):
+            index = json.dumps([{"id": ident, "modified": "2026-01-01T00:00:00Z"} for ident in index_ids])
+            data = zipped([("index/db.json", '{"modified": "2026-12-16T21:59:06Z"}'), ("index/vulns.json", index),
+                           ("ID/GO-2020-0001.json", body("GO-2020-0001", "REVIEWED")),
+                           ("ID/GO-2020-0002.json", body("GO-2020-0002", "UNREVIEWED")), *extra])
+            self.web.pages[item["url"]] = lambda: Response(data, "application/zip")
+        serve(["GO-2020-0001", "GO-2020-0002"])
+        self.assertTrue(self.run_source(item), self.errors)
+        self.assertEqual(self.run_state("go")["counts"], {"records": 2, "reviewed": 1, "unreviewed": 1})
+        serve(["GO-2020-0001"])
+        self.assertFails(item, "색인과 보고서")
+        serve(["GO-2020-0001", "GO-2020-0002"], [("note.txt", "x")])
+        self.assertFails(item, "모르는 파일")
+
+
+class GitTest(Base):
+    """실제 git으로 시험한다. 주소 허용 검사만 로컬 저장소에 맞춘다."""
+
+    def setUp(self):
+        super().setUp()
+        self.upstream = self.root / "upstream"
+        self.upstream.mkdir()
+        self.item = source("rustsec", git=f"file://{self.upstream}", baseline={"records": 1})
+        options = ["protocol.file.allow=always" if value == "protocol.https.allow=always" else value for value in collect.GIT_OPTIONS]
+        for patch in (mock.patch.object(collect, "GIT_OPTIONS", options), mock.patch.object(collect, "allowed", lambda *a: True)):
+            patch.start()
+            self.addCleanup(patch.stop)
+        self.git("init", "-q", "-b", "main")
+        self.day = datetime(2026, 11, 1, tzinfo=UTC)
+
+    def git(self, *arguments, **environment):
+        return subprocess.run(["git", "-C", self.upstream, "-c", "user.name=t", "-c", "user.email=t@example.com", *arguments],
+                              check=True, capture_output=True, text=True, env=os.environ | environment).stdout.strip()
+
+    def commit(self, ident, path=None, body=None):
+        file = self.upstream / (path or f"crates/x/{ident}.md")
+        file.parent.mkdir(parents=True, exist_ok=True)
+        file.write_text(body or f'```toml\n[advisory]\nid = "{ident}"\n```\n\n# x\n')
+        self.day += timedelta(days=5)
+        stamp = self.day.isoformat()
+        self.git("add", ".")
+        self.git("commit", "-qm", ident, GIT_AUTHOR_DATE=stamp, GIT_COMMITTER_DATE=stamp)
+        return self.git("rev-parse", "HEAD")
+
+    def test_fast_forward(self):
+        for number in range(1, 5):
+            head = self.commit(f"RUSTSEC-2020-000{number}")
+        self.assertTrue(self.run_source(self.item), self.errors)
+        run = self.run_state("rustsec")
+        self.assertEqual((run["git"]["commit"], run["counts"]["records"]), (head, 4))
+        self.assertTrue(self.run_source(self.item), self.errors)            # 바뀐 것 없음
+        self.assertEqual(len(self.store.read("rustsec")["runs"]), 1)
+        self.commit("RUSTSEC-2020-0005")
+        head = self.commit("CVE-2020-0001", "rust/std/CVE-2020-0001.md")
+        self.assertTrue(self.run_source(self.item), self.errors)
+        run = self.run_state("rustsec")
+        self.assertEqual((run["git"]["commit"], run["counts"]["rust"], run["counts"]["records"]), (head, 1, 6))
+        with self.store.lock(), contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(collect.verify(self.store), 0)
+        shutil.rmtree(self.root / "raw/git")                                # 작업 위치를 잃어도 조상 확인은 한다
+        self.commit("RUSTSEC-2020-0006")
+        self.assertTrue(self.run_source(self.item), self.errors)
+
+    def test_rewritten_history(self):
+        first = self.commit("RUSTSEC-2020-0001")
+        old = self.commit("RUSTSEC-2020-0002")
+        self.assertTrue(self.run_source(self.item), self.errors)
+        self.git("reset", "-q", "--hard", first)
+        new = self.commit("RUSTSEC-2020-0003")
+        self.assertFails(self.item, "이어지지 않음")
+        entry = {"source": "rustsec", "key": "commit", "from": old, "to": first}
+        self.assertTrue(self.run_source(self.item, rebaseline=[entry]), self.errors)
+        self.assertEqual(self.run_state("rustsec")["git"]["commit"], new)
+
+    def test_rejects(self):
+        self.commit("RUSTSEC-2020-0001")
+        for ident, path, body, text in (("a", "unknown.bin", "x", "모르는 파일"),
+                                        ("b", "crates/x/RUSTSEC-2020-0009.md", '```toml\n[advisory]\nid = "RUSTSEC-2020-0008"\n```\n', "id가 다름"),
+                                        ("c", "crates/x/RUSTSEC-2020-0009.md", "# 머리말 없음", "TOML 머리말")):
+            self.commit(ident, path, body)
+            self.assertFails(self.item, text)
+            (self.upstream / path).unlink()
+        link = self.upstream / "crates/x/RUSTSEC-2020-0007.md"
+        link.symlink_to("/etc/passwd")
+        self.commit("d", "crates/x/RUSTSEC-2020-0006.md", '```toml\n[advisory]\nid = "RUSTSEC-2020-0006"\n```\n')
+        self.assertFails(self.item, "일반 파일이 아니거나")
+
+    def test_environment_is_isolated(self):
+        home = self.root / "home"
+        home.mkdir()
+        (home / ".gitconfig").write_text('[url "file:///nowhere/"]\n insteadOf = file:///\n[http]\n proxy = http://127.0.0.1:9\n')
+        self.commit("RUSTSEC-2020-0001")
+        poison = {"HOME": str(home), "GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "url.file:///nowhere/.insteadOf",
+                  "GIT_CONFIG_VALUE_0": "file:///", "GIT_DIR": "/nowhere", "https_proxy": "http://127.0.0.1:9"}
+        with mock.patch.dict(os.environ, poison):
+            self.assertTrue(self.run_source(self.item), self.errors)
+
+    def test_ghsa(self):
+        item = source("ghsa", git=self.item["git"], baseline={"records": 1})
+        path = "advisories/github-reviewed/2021/12/GHSA-jfh8-c2jp-5v3q/GHSA-jfh8-c2jp-5v3q.json"
+        self.commit("x", path, '{"id": "GHSA-jfh8-c2jp-5v3q", "modified": "2026-01-01T00:00:00Z", "withdrawn": "2026-01-01T00:00:00Z"}')
+        self.commit("y", "advisories/unreviewed/2021/a.json", "읽지 않음")
+        self.assertTrue(self.run_source(item), self.errors)
+        self.assertEqual(self.run_state("ghsa")["counts"], {"records": 1, "withdrawn": 1})
+
+
+# ── KISA ──────────────────────────────────────────────────────────────────
+
+class KisaTest(Base):
+    def setUp(self):
+        super().setUp()
+        self.item = source("kisa", boards=[{"id": "B0000133", "name": "보안공지", "menuNo": "205020"}], maxMissing=2, maxBodyFailed=2)
+        self.posts, self.broken, self.views = {}, {}, 0
+        self.web.open = self.answer
+        self.extra = {}
+
+    def add(self, *numbers, day="2020-01-01", **fields):
+        for number in numbers:
+            self.posts[str(number)] = {"title": f"공지 {number}", "date": day, "body": f"본문 {number}", "files": ""} | fields
+
+    def list_html(self, page):
+        chosen = list(self.posts.items())[(page - 1) * 2:page * 2]
+        rows = "".join(f'<tr><td class="num">1</td><td class="sbj tal"><a href="/kr/bbs/view.do?searchCnd=&amp;nttId={ident}">\n '
+                       f'{post["title"]}\n</a></td><td class="date">{post["date"]}</td></tr>' for ident, post in chosen)
+        return f"<span>총 게시물 <strong>{len(self.posts) + self.extra.get('total', 0):,} </strong>건</span><table>{rows}</table>"
+
+    def view_html(self, ident):
+        self.views += 1
+        post = self.posts.get(ident) or self.extra.get(ident) or {"title": "", "date": "", "body": "", "files": ""}
+        number = ident if ident in self.posts or ident in self.extra else "0"
+        return (f'<input type="hidden"\n name="nttId"\n value="{number}" /><input type="hidden" name="bbsId" value="B0000133" />'
+                f'<div class="b_title"><h2>{post["title"]}</h2><span>{post["date"]}</span></div>{post["files"]}'
+                f'<div class="content_html">{post["body"]}</div>\n<!-- SNS 공유 --><nav></nav><!-- 조회수 {self.views} -->')
+
+    def answer(self, request, timeout):
+        url = request.full_url
+        self.web.requests.append(url)
+        query = dict(part.split("=") for part in url.partition("?")[2].split("&"))
+        if "list.do" in url:
+            return Response(self.list_html(int(query["pageIndex"])).encode(), "text/html;charset=utf-8")
+        if "view.do" in url:
+            if query["nttId"] in self.broken:
+                return Response("<!-- 시스템 에러 -->".encode(), "text/html")
+            return Response(self.view_html(query["nttId"]).encode(), "text/html")
+        return Response(b"PNG", "image/png")
+
+    def index(self, number):
+        return self.store.read("kisa-index")["posts"][f"B0000133/{number}"]
+
+    def viewed(self):
+        found = [url.rpartition("=")[2] for url in self.web.requests if "view.do" in url]
+        self.web.requests.clear()
+        return sorted(found)
+
+    def later(self, **delta):
+        self.now += timedelta(**delta)
+        self.web.requests.clear()
+
+    def test_collect_and_recheck(self):
+        self.add(1, 2, 3)
+        self.add(4, day="2026-12-20", title="A &lt;b&gt; &amp;  C")
+        self.assertTrue(self.run_source(self.item), self.errors)
+        self.assertEqual(self.viewed(), ["1", "2", "3", "4"])
+        self.assertEqual(self.index(4)["title"], "A <b> & C")
+        self.assertEqual(self.run_state("kisa")["counts"]["records"], 4)
+        self.later(days=1)
+        self.assertTrue(self.run_source(self.item))
+        self.assertEqual(self.viewed(), ["4"])                  # 최근 글만 다시 확인
+        self.assertEqual(len(self.index(4)["originals"]), 1)    # 조회수만 바뀐 글은 새로 저장하지 않음
+        self.posts["4"]["body"] = "고친 본문"
+        self.later(days=1)
+        self.assertTrue(self.run_source(self.item))
+        self.assertEqual(len(self.index(4)["originals"]), 2)
+        self.later(days=31)
+        self.assertTrue(self.run_source(self.item))
+        self.assertEqual(self.viewed(), ["1", "2", "3", "4"])
+
+    def test_title_change_forces_recheck(self):
+        self.add(1, 2)
+        self.run_source(self.item)
+        self.posts["1"]["title"] = "바뀐 제목"
+        self.later(days=1)
+        self.assertTrue(self.run_source(self.item))
+        self.assertEqual((self.viewed(), self.index(1)["title"]), (["1"], "바뀐 제목"))
+
+    def test_temporary_gap_is_not_deletion(self):
+        self.add(1, 2, 3)
+        self.run_source(self.item)
+        kept = self.posts.pop("2")
+        self.extra["2"] = kept
+        self.later(hours=1)
+        self.assertTrue(self.run_source(self.item))
+        self.assertEqual((self.index(2)["state"], self.viewed()), ("missing", []))
+        self.posts["2"] = self.extra.pop("2")
+        self.later(days=2)
+        self.assertTrue(self.run_source(self.item))
+        self.assertEqual((self.index(2)["state"], self.viewed()), ("present", ["2"]))
+        self.assertNotIn("missingSince", self.index(2))
+
+    def test_unlisted_then_deleted(self):
+        self.add(1, 2, 3)
+        self.run_source(self.item)
+        original = self.index(2)["originals"]
+        self.extra["2"] = self.posts.pop("2")
+        self.later(days=1)
+        self.run_source(self.item)
+        self.later(days=1)
+        self.assertTrue(self.run_source(self.item))
+        self.assertEqual(self.index(2)["state"], "unlisted")
+        del self.extra["2"]
+        self.later(days=31)
+        self.assertTrue(self.run_source(self.item))
+        self.assertEqual((self.index(2)["state"], self.index(2)["originals"]), ("deleted", original))
+        self.assertIn(original[0]["sha256"], self.objects())
+        self.add(2)
+        self.later(days=1)
+        self.assertTrue(self.run_source(self.item))
+        self.assertEqual(self.index(2)["state"], "present")
+
+    def test_mass_disappearance_is_not_recorded(self):
+        self.add(*range(1, 7))
+        self.run_source(self.item)
+        for number in ("1", "2", "3"):
+            del self.posts[number]
+        self.later(days=1)
+        before = (self.root / "state/kisa-index.json").read_bytes()
+        self.assertFails(self.item, "목록에서 빠진 글이 3건")
+        self.assertEqual(before, (self.root / "state/kisa-index.json").read_bytes())
+        accepted = {"kisa": {"kisa_missing": {"B0000133/1"}}}
+        self.assertTrue(self.run_source(self.item, accepted=accepted), self.errors)
+
+    def test_incomplete_list_changes_nothing(self):
+        self.add(1, 2, 3)
+        self.run_source(self.item)
+        self.extra["total"] = 1
+        self.later(days=1)
+        self.assertFails(self.item, "총 게시물 4건인데 목록에서 3건")
+        self.assertEqual(self.index(1)["state"], "present")
+
+    def test_failed_posts(self):
+        self.add(*range(1, 8))
+        self.broken = {"2", "3"}
+        self.assertTrue(self.run_source(self.item), self.errors)
+        self.assertIn("본문을 받지 못함: B0000133/2", self.output)
+        self.assertEqual(self.index(2)["bodyError"]["since"], "2026-12-23T15:00:00+00:00")
+        self.broken = {"2", "3", "4"}
+        self.posts["4"]["title"] = "바뀜"
+        self.later(days=1)
+        self.assertFails(self.item, "본문을 받지 못한 글이 3건")
+        self.assertEqual(self.index(2)["bodyError"]["since"], "2026-12-23T15:00:00+00:00")
+        self.assertEqual(len(self.index(4)["originals"]), 1)
+        accepted = {"kisa": {"kisa_body_failed": {"B0000133/2"}}}
+        self.assertTrue(self.run_source(self.item, accepted=accepted), self.errors)
+        self.broken = set()
+        self.later(days=1)
+        self.assertTrue(self.run_source(self.item))
+        self.assertNotIn("bodyError", self.index(2))
+
+    def test_outage_stops_early_and_resumes(self):
+        self.add(*range(1, 20))
+        self.broken = {str(number) for number in range(5, 20)}
+        self.assertFails(self.item, "연달아 실패")
+        self.assertLess(len(set(self.viewed())), 12)
+        saved = {number for number in range(1, 20) if self.index(number)["originals"]}
+        self.assertTrue(saved)
+        self.broken = set()
+        self.later(minutes=5)
+        self.assertTrue(self.run_source(self.item), self.errors)
+        self.assertEqual(set(self.viewed()), {str(number) for number in range(1, 20)} - {str(number) for number in saved})
+
+    def test_lost_original_is_fetched_again(self):
+        self.add(1, 2)
+        self.run_source(self.item)
+        path = self.store.object(self.index(1)["originals"][0]["sha256"])
+        path.chmod(0o644)
+        path.write_bytes(b"broken")
+        with self.store.lock(), contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(collect.verify(self.store), 1)
+        self.later(minutes=1)
+        self.assertTrue(self.run_source(self.item, force=False))
+        self.assertEqual(self.viewed(), ["1"])
+        self.assertTrue(self.store.good(self.index(1)["originals"][-1]["sha256"]))
+
+    def test_legacy_extract(self):
+        folder = self.root / "kisa/B0000133"
+        folder.mkdir(parents=True)
+        (folder / "index.json").write_text(json.dumps({"notices": [
+            {"nttId": "1", "noticeDate": "2020-01-01", "title": "공지 1"}, {"nttId": "9", "noticeDate": "2019-01-01", "title": "지워진 글"}]}))
+        for name in ("1", "9"):
+            (folder / f"{name}.html").write_text("추출본")
+        self.add(1, 2)
+        self.assertTrue(self.run_source(self.item, legacy=self.root / "kisa"), self.errors)
+        self.assertEqual((self.index(9)["state"], self.index(9)["originals"][0]["form"]), ("missing", "extract"))
+        self.assertNotIn("form", self.index(1)["originals"][0])
+        self.later(days=1)
+        self.assertTrue(self.run_source(self.item))
+        self.assertEqual(self.index(9)["state"], "deleted")
+
+    def test_index_is_restored_from_last_run(self):
+        self.add(1, 2)
+        self.run_source(self.item)
+        (self.root / "state/kisa-index.json").unlink()
+        self.later(days=1)
+        self.assertTrue(self.run_source(self.item))
+        self.assertEqual(self.viewed(), [])
+
+    def test_images_and_attachments(self):
+        call = """<a onclick="fileDown('Elqw4-x','691','B0000133')" href="javascript:void(0)" title="보고서.pdf 파일 다운로드"><span>보고서.pdf</span></a>"""
+        self.add(1, body='<img src="data:image/png;base64,AA"><img src="/utl/web/imageSrc.do?path=a&amp;b=c">'
+                         '<img src="http://192.168.103.46:9000/x.jpg"></div></div>', files=f'<div class="attach">{call}</div>')
+        self.assertTrue(self.run_source(self.item), self.errors)
+        post = self.index(1)
+        self.assertEqual(post["attachments"], [{"atchFileId": "Elqw4-x", "fileSn": "691", "name": "보고서.pdf"}])
+        self.assertEqual([image["url"] for image in post["images"]],
+                         ["https://www.boho.or.kr/utl/web/imageSrc.do?path=a&b=c", "http://192.168.103.46:9000/x.jpg"])
+        self.assertIn(post["images"][0]["sha256"], self.objects())
+        self.assertIn("허용되지 않은 주소", post["images"][1]["error"])
+        self.assertFalse([url for url in self.web.requests if "FileDown" in url or "192.168" in url])
+
+    def test_view_is_strict(self):
+        self.add(1)
+        good = self.view_html("1")
+        read = lambda text: collect.read_view(text, "B0000133", "1", "공지 1", "2020-01-01")
+        self.assertEqual(read(good)["attachments"], [])
+        for old, new in (('value="1"', 'value="2"'), ("공지 1", "다른 제목"), ("2020-01-01", "2020-01-02"),
+                         ("본문 1", " &nbsp; "), ("B0000133", "B0000302"), ("<!-- SNS 공유 -->", ""), ('value="1"', 'value="0"')):
+            self.assertIn(old, good)
+            with self.assertRaises(collect.Fail, msg=new):
+                read(good.replace(old, new))
+        self.assertIsNone(read(self.view_html("없음")))
+
+    def test_list_is_strict(self):
+        self.add(1, 2)
+        total, rows = collect.list_page(self.list_html(1))
+        self.assertEqual((total, rows["1"]), (2, ("공지 1", "2020-01-01")))
+        for old, new in (("총 게시물", "합계"), ('<td class="date">2020-01-01</td></tr></table>', "</tr></table>")):
+            with self.assertRaises(collect.Fail):
+                collect.list_page(self.list_html(1).replace(old, new))
+
+
+if __name__ == "__main__":
+    unittest.main()
