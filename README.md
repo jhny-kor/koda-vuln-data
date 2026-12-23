@@ -2,12 +2,12 @@
 
 KODA가 쓰는 취약점 자료의 수집·정제 설계와 자료 명세서입니다. 맥미니의 작업 폴더는 `~/Documents/security-data`이고, 받은 원본도 이 폴더에 저장하지만 git에는 올리지 않습니다.
 
-- 설계: [vulnerability-knowledge-design-ko.md](vulnerability-knowledge-design-ko.md) (초안 5.7)
+- 설계: [vulnerability-knowledge-design-ko.md](vulnerability-knowledge-design-ko.md) (초안 5.8)
 - 자료 명세서: [vulnerability-data-spec-ko.md](vulnerability-data-spec-ko.md). Tracker는 이 문서를 보고 구현합니다
 - 기계가 읽는 정의: [schema/knowledge.sql](schema/knowledge.sql), [schema/claim-value.schema.json](schema/claim-value.schema.json), [sources.json](sources.json)
 - 양자내성암호 적용 대상: [pqc-application-scope-ko.md](pqc-application-scope-ko.md)
 - 온톨로지 조사와 설계 반영안: [ontology-research-ko.md](ontology-research-ko.md)
-- 수집기: [collect.py](collect.py), 시험: [test_collect.py](test_collect.py). 표준 라이브러리만 씁니다(Python 3.11 이상)
+- 수집기: [collect.py](collect.py), 시험: [test_collect.py](test_collect.py). 명세서 조회식과 스키마 시험: [test_schema.py](test_schema.py). 표준 라이브러리만 씁니다(Python 3.11 이상)
 - 기존 수집기: KODA SBOM Tracker 저장소(`~/Documents/security-sbom-dependecy`)의 `scripts/collect-unified-data.py`, `vuln-db/collect-windows-vulnerability-data.py`. Tracker가 지금 쓰는 자료는 아직 이쪽이 만듭니다
 
 ## 수집하기
@@ -24,7 +24,7 @@ python3 collect.py
 | `python3 collect.py --force` | 20시간이 지나지 않아도 수집 |
 | `python3 collect.py --status` | 출처별 기준일, 오래됨 여부, 마지막 실패 사유, 마지막 명령이 시작되지 못한 사유 |
 | `python3 collect.py --verify` | 보관 중인 원본 전체의 해시 점검. 한 달에 한 번. 손상된 원본은 `raw/quarantine/objects/`로 옮기고 깨진 git 작업 저장소도 그곳으로 옮김. 다음 수집이 다시 받음 |
-| `python3 -m unittest` | 수집기 시험(네트워크를 쓰지 않음) |
+| `python3 -m unittest` | 수집기와 스키마 시험(네트워크를 쓰지 않음) |
 
 - 종료 코드는 0 성공, 1 실패하거나 오래된 출처 또는 손상된 원본이 있음, 2 실행하지 못함입니다.
 - 한 출처가 실패해도 나머지는 계속하고, 실패한 출처의 이전 원본은 그대로 남습니다. 사유는 `state/log.jsonl`에 있습니다.

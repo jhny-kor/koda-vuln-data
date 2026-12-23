@@ -1,12 +1,11 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "urn:koda:knowledge:claim:1.0",
-  "title": "knowledge.db claim 한 행 (value와 locator를 JSON으로 푼 상태)",
+  "title": "knowledge.db claim_row 한 행에서 n, state, sha256, logical_path를 뺀 것 (value와 locator를 JSON으로 푼 상태)",
   "type": "object",
   "required": ["subject", "predicate", "object", "value", "asserter", "derivation", "record_id", "locator"],
   "additionalProperties": false,
   "properties": {
-    "id": {"$ref": "#/$defs/sha256"},
     "subject": {"$ref": "#/$defs/entityId"},
     "predicate": {"type": "string"},
     "object": {"anyOf": [{"type": "null"}, {"$ref": "#/$defs/entityId"}]},
@@ -179,7 +178,25 @@
             "closureAllowed": {"type": "boolean"},
             "unbounded": {"const": true},
             "intervals": {"type": "array", "items": {"$ref": "#/$defs/interval"}},
-            "condition": {"type": "object"},
+            "condition": {
+              "oneOf": [
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["ref"],
+                  "properties": {"ref": {"type": "string", "pattern": "^/configurations/[0-9]+$"}}
+                },
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "minProperties": 1,
+                  "properties": {
+                    "os": {"type": "array", "minItems": 1, "items": {"type": "string"}},
+                    "arch": {"type": "array", "minItems": 1, "items": {"type": "string"}}
+                  }
+                }
+              ]
+            },
             "platforms": {"type": "array", "items": {"type": "string"}},
             "context": {
               "type": "array",
