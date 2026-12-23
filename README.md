@@ -7,19 +7,41 @@ KODA가 쓰는 취약점 자료의 수집·정제 설계와 자료 명세서입�
 - 기계가 읽는 정의: [schema/knowledge.sql](schema/knowledge.sql), [schema/claim-value.schema.json](schema/claim-value.schema.json), [sources.json](sources.json)
 - 양자내성암호 적용 대상: [pqc-application-scope-ko.md](pqc-application-scope-ko.md)
 - 온톨로지 조사와 설계 반영안: [ontology-research-ko.md](ontology-research-ko.md)
-- 수집기 코드: KODA SBOM Tracker 저장소(`~/Documents/security-sbom-dependecy`)의 `scripts/collect-unified-data.py`, `vuln-db/collect-windows-vulnerability-data.py`
-- 수집기가 이 폴더를 기본 저장 위치로 씁니다. 하위 폴더는 수집기가 처음 실행될 때 만듭니다.
+- 수집기: [collect.py](collect.py), 시험: [test_collect.py](test_collect.py). 표준 라이브러리만 씁니다(Python 3.11 이상)
+- 기존 수집기: KODA SBOM Tracker 저장소(`~/Documents/security-sbom-dependecy`)의 `scripts/collect-unified-data.py`, `vuln-db/collect-windows-vulnerability-data.py`. Tracker가 지금 쓰는 자료는 아직 이쪽이 만듭니다
+
+## 수집하기
+
+```bash
+python3 collect.py
+```
+
+출처 10개를 차례로 받아 검사하고, 통과한 것만 `raw/`와 `state/`에 기록합니다. 처음에는 KISA 전체 페이지 때문에 약 35분, 다음부터는 바뀐 것만 받습니다. 20시간 안에 성공한 출처는 건너뜁니다.
+
+| 명령 | 하는 일 |
+|---|---|
+| `python3 collect.py kev kisa` | 적은 출처만 수집 |
+| `python3 collect.py --force` | 20시간이 지나지 않아도 수집 |
+| `python3 collect.py --status` | 출처별 기준일, 오래됨 여부, 마지막 실패 사유 |
+| `python3 collect.py --verify` | 보관 중인 원본 전체의 해시 점검. 한 달에 한 번 |
+| `python3 -m unittest` | 수집기 시험(네트워크를 쓰지 않음) |
+
+- 종료 코드는 0 성공, 1 실패하거나 오래된 출처 또는 손상된 원본이 있음, 2 실행하지 못함입니다.
+- 한 출처가 실패해도 나머지는 계속하고, 실패한 출처의 이전 원본은 그대로 남습니다. 사유는 `state/log.jsonl`에 있습니다.
+- `sources.json`, `curation/`, `collect.py`에 커밋하지 않은 변경이 있으면 수집하지 않습니다.
+- 출처가 정당하게 CVE를 빼거나 건수를 줄여 검사에 걸리면, 원인을 확인하고 `curation/`에 적어 커밋한 뒤 다시 실행합니다(설계서 9.5절).
 
 ## 폴더 구조
 
 | 경로 | 내용 | 상태 |
 |------|------|------|
-| `kisa/` | 기존 수집기가 받은 KISA 공지 본문 추출본 | 있음(69MB). 새 수집기의 첫 실행에서 전체 페이지로 다시 받음 |
+| `kisa/` | 기존 수집기가 받은 KISA 공지 본문 추출본 | 있음(69MB). 새 수집기는 전체 페이지를 `raw/`에 따로 받음 |
 | `nvd/` `grype-db/` `tools/` `assets/` | 기존 수집기 저장본 | 없음 |
-| `sources.json` | 출처 10개의 주소, 검사, 첫 수집 기준 건수, 이용조건 | 있음. 이 값을 읽는 수집기는 구현 전 |
+| `sources.json` | 출처 10개의 주소, 검사, 첫 수집 기준 건수, 이용조건 | 있음 |
 | `schema/` | 테이블 정의와 주장 형식 | 있음 |
-| `state/` `raw/` | 새 출처 원본과 출처별 상태 | 설계서 6절, 구현 전 |
-| `curation/` | 국산 제품 대응표와 허용 기록 | 설계서 8절, 구현 전 |
+| `raw/` | 받은 원본(내용 주소)과 git 작업 위치 | 있음. 설계서 6.1절 |
+| `state/` | 출처별 성공 기록, KISA 글별 상태, 실행 기록 | 있음. 설계서 6.1절 |
+| `curation/` | 국산 제품 대응표와 허용 기록 | 아직 없음(필요할 때 만듦). 설계서 9.5절, 10.4절 |
 | `build/` | `knowledge.db`, `build-manifest.json` | 설계서 10절, 구현 전 |
 
 ## 현재 상태 (2026-12-23)
