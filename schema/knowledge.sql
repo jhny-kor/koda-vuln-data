@@ -74,7 +74,7 @@ CREATE TABLE claim (
     'hasNotice','describes','mentions','product_status','fixed_in','informational',
     'affects','doesNotAffect','fixedIn','underInvestigationFor',
     'hasWeakness','hasAttackPattern','hasAssessment','catalogEntry',
-    'withdrawn','replacedBy','hasTag')),
+    'withdrawn','replacedBy','hasTag','hasReference')),
   object INTEGER REFERENCES entity,
   value TEXT CHECK (value IS NULL OR json_valid(value)),
   asserter TEXT NOT NULL,
