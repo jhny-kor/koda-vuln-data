@@ -59,7 +59,7 @@ CREATE TABLE alias_assertion (
   PRIMARY KEY (a, b, relation, record)
 ) WITHOUT ROWID;
 
--- 여러 주장이 함께 쓰는 조건 원문(NVD AND·running-on). 주장의 value.condition.ref가 locator를 가리킨다.
+-- 여러 주장이 함께 쓰는 조건 원문(NVD configurations와 CVE cpeApplicability의 AND·running-on). 주장의 value.condition.ref가 locator를 가리킨다.
 CREATE TABLE condition (
   record INTEGER NOT NULL REFERENCES record,
   locator TEXT NOT NULL,

@@ -184,7 +184,7 @@
                   "type": "object",
                   "additionalProperties": false,
                   "required": ["ref"],
-                  "properties": {"ref": {"type": "string", "pattern": "^/configurations/[0-9]+$"}}
+                  "properties": {"ref": {"type": "string", "pattern": "^(/configurations|/containers/(cna|adp/[0-9]+)/cpeApplicability)/[0-9]+$"}}
                 },
                 {
                   "type": "object",
