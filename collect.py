@@ -764,9 +764,10 @@ def list_page(text: str) -> tuple[int, dict[str, tuple[str, str]]]:
     rows = {}
     for row in re.findall(r"<tr>(.*?)</tr>", text, re.DOTALL):
         link = re.search(r'<a [^>]*?nttId=(\d+)"[^>]*>(.*?)</a>', row, re.DOTALL)
-        day = re.search(r'<td class="date">\s*(\d{4}-\d\d-\d\d)\s*</td>', row)
-        if link and day and squash(link[2]):
-            rows[link[1]] = (squash(link[2]), day[1])
+        # 취약점 정보 게시판은 심각도·CVSS 칸도 class="date"라서 날짜 모양인 칸만 고른다.
+        days = re.findall(r'<td class="date"[^>]*>\s*(\d{4}-\d\d-\d\d)\s*</td>', row)
+        if link and len(days) == 1 and squash(link[2]):
+            rows[link[1]] = (squash(link[2]), days[0])
     need(set(re.findall(r'href="/kr/bbs/view\.do\?[^"]*nttId=(\d+)"', text)) == rows.keys(), "목록에서 읽지 못한 줄이 있음")
     return int(total[1].replace(",", "")), rows
 

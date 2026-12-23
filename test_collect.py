@@ -931,6 +931,9 @@ class KisaTest(Base):
         self.add(1, 2)
         total, rows = collect.list_page(self.list_html(1))
         self.assertEqual((total, rows["1"]), (2, ("공지 1", "2020-01-01")))
+        other = ('<td class="date" data-label="심각도 :"><span> High </span></td><td class="date" data-label="CVSS :"> 8.4 </td>'
+                 '<td class="date" data-label="게시일 :">\n 2020-01-01 </td>')      # 취약점 정보 게시판의 표
+        self.assertEqual(collect.list_page(self.list_html(1).replace('<td class="date">2020-01-01</td>', other)), (total, rows))
         for old, new in (("총 게시물", "합계"), ('<td class="date">2020-01-01</td></tr></table>', "</tr></table>")):
             with self.assertRaises(collect.Fail):
                 collect.list_page(self.list_html(1).replace(old, new))
