@@ -211,7 +211,7 @@ class Store:
     def log(self, **entry):
         """기록에 실패해도(디스크가 찼을 때) 나머지 출처는 계속한다."""
         try:
-            with open(self.state / "log.jsonl", "a", encoding="utf-8") as file:
+            with open(self.state / "log.jsonl", "a", encoding="utf-8", errors="backslashreplace") as file:
                 file.write(json.dumps(entry, ensure_ascii=False) + "\n")
         except OSError as error:
             print(f"실행 기록을 쓰지 못함: {error}", file=sys.stderr, flush=True)
@@ -370,6 +370,7 @@ def accept(context: Context, result: dict, commit: str) -> dict:
         else:
             gone = sorted(old.keys() - ids.keys() - allowed_gone)
             need(not gone, f"사라진 ID {len(gone)}건: {', '.join(gone)}")
+            need(store.good(context.previous["ids"]) or records >= context.previous["counts"]["records"], "이전보다 건수가 적음")
             back = sorted(key for key in old.keys() & ids.keys() if ids[key] < old[key])
             if back:
                 warnings.append(f"수정 시각이 이전보다 이른 레코드 {len(back)}건: {', '.join(back[:5])}")
@@ -377,6 +378,8 @@ def accept(context: Context, result: dict, commit: str) -> dict:
         other = store.source("nvd" if name == "cvelist" else "cvelist")
         near = other and abs(age(other["runs"][-1]["checkedAt"], context.now)) <= timedelta(days=3)
         other_ids = read_ids(store, other["runs"][-1]["ids"]) if near else None
+        if other and not other_ids:
+            warnings.append("cvelist와 NVD의 CVE 목록을 맞춰 보지 못함(3일 안에 받은 멀쩡한 목록이 없음)")
         if other_ids:
             apart = len(ids.keys() ^ other_ids.keys())
             need(apart <= MAX_DROP * len(ids.keys() | other_ids.keys()), f"cvelist와 NVD의 CVE가 {apart}건 다름")
@@ -691,7 +694,8 @@ GIT_OPTIONS = ["-c", "http.proxy=", "-c", "http.followRedirects=false", "-c", "c
 def git(folder: Path, *arguments: str, data: bytes | None = None, check=True) -> bytes:
     """사용자·시스템 설정과 프록시 환경 변수를 물려받지 않는 git."""
     environment = {"PATH": os.environ["PATH"], "HOME": "/var/empty", "LC_ALL": "C", "GIT_CONFIG_NOSYSTEM": "1",
-                   "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_TERMINAL_PROMPT": "0"}
+                   "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_TERMINAL_PROMPT": "0",
+                   "GIT_CEILING_DIRECTORIES": str(Path(folder).resolve().parent)}     # 깨진 저장소 대신 바깥 저장소를 건드리지 않는다
     try:
         done = subprocess.run(["git", *GIT_OPTIONS, "-C", str(folder), *arguments], input=data, env=environment,
                               capture_output=True, timeout=MAX_SECONDS)
@@ -740,7 +744,7 @@ def git_source(context: Context) -> dict:
             try:
                 git(repository, "fetch", "-q", "--no-tags", depth, source["git"], branch)
             except Fail as error:
-                if "no commits selected" not in str(error):
+                if not re.search("no commits selected|error processing shallow info", str(error)):     # file://, https://
                     raise
                 continue            # 새 이력이 그 날짜보다 오래됨. 마지막은 rebaseline에 적은 커밋 그 자체인지만 본다
             if git(repository, "merge-base", "--is-ancestor", pinned, "refs/koda/candidate", check=False):
@@ -919,8 +923,9 @@ def kisa_listing(context: Context, board: dict) -> dict:
 
 
 def kisa_images(context: Context, urls: list[str], page_url: str, known: list[dict]) -> list[dict]:
-    """본문 이미지. 받지 못해도 공지 수집의 실패가 아니다. 본문에서 빠진 이미지는 former로 남긴다."""
-    saved, found = {item["url"]: item for item in known if "sha256" in item}, []
+    """본문 이미지. 받지 못해도 공지 수집의 실패가 아니다. 지금 본문의 것이 아닌 이전 이미지는 former로 남긴다."""
+    known = [item for item in known if "sha256" in item]
+    saved, found = {item["url"]: item for item in reversed(known)}, []         # 같은 주소면 앞의 것(최근 것)
     for src in dict.fromkeys(urls):
         if src.startswith("data:"):     # 페이지 원본에 들어 있음
             continue
@@ -934,8 +939,8 @@ def kisa_images(context: Context, urls: list[str], page_url: str, known: list[di
             found.append({"url": url, "sha256": info["sha256"], "size": info["size"], "receivedAt": info["receivedAt"]})
         except (Fail, ValueError) as error:
             found.append({"url": url, "error": str(error)})
-    now = {item["url"] for item in found}
-    return found + [item | {"former": True} for url, item in saved.items() if url not in now]
+    now = {item.get("sha256") for item in found}
+    return found + [item | {"former": True} for item in known if item["sha256"] not in now]
 
 
 def kisa_post(context: Context, key: str, post: dict) -> str | None:
@@ -973,9 +978,6 @@ def kisa_post(context: Context, key: str, post: dict) -> str | None:
             post["originals"].append({field: info[field] for field in ("sha256", "size", "receivedAt")})
         post |= {"checkedAt": stamp, "contentHash": view["contentHash"], "attachments": view["attachments"],
                  "images": kisa_images(context, view["images"], url, post.get("images", []))}
-        for item in saved_items(post):
-            if not context.store.object(item["sha256"]).is_file():      # 손상되어 옮겨졌고 같은 내용을 다시 받지 못함
-                item["lost"] = stamp
         post.pop("recheck", None)
         post.pop("bodyError", None)
         if post["state"] == "missing":
@@ -1039,6 +1041,13 @@ def kisa(context: Context) -> dict:
                 print(f"  kisa: {number}/{len(todo)}", flush=True)
     finally:
         save()
+    for post in posts.values():
+        for item in post["originals"] + post.get("images", []):
+            if "sha256" in item and store.object(item["sha256"]).is_file():
+                item.pop("lost", None)              # 백업에서 되돌림
+            elif "sha256" in item and "bodyError" not in post and post["state"] != "missing":
+                item.setdefault("lost", stamp)      # 손상되어 옮겨졌고 같은 내용을 다시 받지 못함
+    save()
     states = [post["state"] for post in posts.values()]
     failed = [key for key, post in posts.items() if "bodyError" in post and post["state"] == "present"]
     counted = [key for key in failed if key not in context.accepted.get("kisa_body_failed", set())]
@@ -1071,6 +1080,7 @@ def load_curation(root: Path) -> tuple[dict, list]:
         for item in items:
             need(isinstance(item, dict) and all(item.get(field) not in (None, "", []) for field in (*fields, "reason", "url", "by", "date")),
                  f"{name}에 빠진 항목이 있음: {item}")
+            need(all(isinstance(item[field], str) for field in fields[:2]) and item["source"] in COLLECT, f"{name}의 출처나 이름이 틀림: {item}")
         return items
     accepted = {}
     for item in entries("overrides.json", ("source", "check")):
@@ -1095,10 +1105,10 @@ def fresh_enough(store: Store, source: dict, state: dict | None, now: datetime) 
     if not state:
         return False
     passed = age(state["runs"][-1]["checkedAt"], now)
-    if source["id"] == "kisa" and store.posts() is None or source.get("git") and not (store.raw / "git" / source["id"]).exists():
+    if source["id"] == "kisa" and store.posts() is None or source.get("git") and not (store.raw / "git" / source["id"] / "refs/koda/pinned").is_file():
         return False
     return timedelta(0) <= passed < timedelta(hours=source["minIntervalHours"]) and all(
-        store.object(sha).is_file() for sha in store.referenced({source["id"]: state}, posts=source["id"] == "kisa"))
+        store.object(sha).is_file() for sha in store.referenced({source["id"]: {"runs": state["runs"][-1:]}}, posts=source["id"] == "kisa"))
 
 
 def collect_one(store: Store, source: dict, config: dict, commit: str, accepted: dict, rebaseline: list,
@@ -1131,7 +1141,7 @@ def collect_one(store: Store, source: dict, config: dict, commit: str, accepted:
 
 
 def status(store: Store, sources: list[dict], now: datetime) -> int:
-    attempts, stale, log = {}, 0, store.state / "log.jsonl"
+    attempts, stale, log, entry = {}, 0, store.state / "log.jsonl", {}
     for line in log.read_text(encoding="utf-8", errors="replace").splitlines() if log.exists() else []:
         try:
             entry = json.loads(line)
@@ -1160,11 +1170,14 @@ def status(store: Store, sources: list[dict], now: datetime) -> int:
             print(f"{name:8} 받은 적 없음")
         if last.get("result") in ("failed", "interrupted"):
             print(f"         마지막 시도 {'실패' if last['result'] == 'failed' else '중단'}({last.get('at')}): {last.get('reason', '')}")
+    if attempts and entry is attempts.get("-"):
+        print(f"마지막 명령을 실행하지 못함({entry.get('at')}): {entry.get('reason', '')}")
     return 1 if stale else 0
 
 
 def verify(store: Store) -> int:
     """보관 중인 원본을 모두 다시 읽어 해시를 확인한다. 손상된 것은 옮겨 두고 다음 수집이 다시 받게 한다."""
+    git(store.root, "version")          # git 자체의 문제를 저장소 손상으로 보지 않는다
     runs = store.runs()
     wanted, damaged, present, problems = store.referenced(runs), [], set(), []
     for path in sorted((store.raw / "objects").glob("*/*")):
@@ -1185,9 +1198,10 @@ def verify(store: Store) -> int:
                 git(repository, "fsck", "--no-dangling", "--no-progress")
                 tree = git(repository, "rev-parse", f"{run['git']['commit']}^{{tree}}").decode().strip()
                 need(tree == run["git"]["tree"], f"{run['git']['commit']}의 트리가 기록과 다름")
-            except Fail as error:       # 출처에서 그대로 다시 받을 수 있으므로 지운다
-                problems.append(f"{name}: 지우고 다음 수집에서 다시 받음: {error}")
-                shutil.rmtree(repository, ignore_errors=True)
+            except Fail as error:       # 출처가 이력을 다시 썼으면 여기에만 남아 있을 수 있으므로 지우지 않는다
+                problems.append(f"{name}: 격리 폴더로 옮기고 다음 수집에서 다시 받음: {error}")
+                if repository.exists():
+                    store.quarantine("objects", [repository])
     report = {"at": datetime.now(UTC).isoformat(timespec="seconds"), "objects": len(present), "bad": bad,
               "missing": sorted(wanted - present - set(bad)), "problems": problems, "unreferenced": len(present - wanted)}
     store.write("scrub", report)

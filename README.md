@@ -22,8 +22,8 @@ python3 collect.py
 |---|---|
 | `python3 collect.py kev kisa` | 적은 출처만 수집 |
 | `python3 collect.py --force` | 20시간이 지나지 않아도 수집 |
-| `python3 collect.py --status` | 출처별 기준일, 오래됨 여부, 마지막 실패 사유 |
-| `python3 collect.py --verify` | 보관 중인 원본 전체의 해시 점검. 한 달에 한 번. 손상된 원본은 `raw/quarantine/objects/`로 옮기고 깨진 git 작업 저장소는 지움. 다음 수집이 다시 받음 |
+| `python3 collect.py --status` | 출처별 기준일, 오래됨 여부, 마지막 실패 사유, 마지막 명령이 시작되지 못한 사유 |
+| `python3 collect.py --verify` | 보관 중인 원본 전체의 해시 점검. 한 달에 한 번. 손상된 원본은 `raw/quarantine/objects/`로 옮기고 깨진 git 작업 저장소도 그곳으로 옮김. 다음 수집이 다시 받음 |
 | `python3 -m unittest` | 수집기 시험(네트워크를 쓰지 않음) |
 
 - 종료 코드는 0 성공, 1 실패하거나 오래된 출처 또는 손상된 원본이 있음, 2 실행하지 못함입니다.

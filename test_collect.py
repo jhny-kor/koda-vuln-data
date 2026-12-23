@@ -334,6 +334,31 @@ class StateTest(Base):
             self.assertFails(self.item, "사라진 ID 1건: CVE-2021-1001" if run["checkedAt"] and path.name != self.store.read("kev")["runs"][0]["ids"]
                              else "이전보다 건수가 적음", accepted=accepted)
 
+    def test_damaged_id_list_does_not_hide_a_shrunken_feed(self):
+        self.serve([1000, 1001, 1002], "2026-12-20")
+        self.run_source(self.item)
+        self.serve([1000, 1001, 1002, 1003, 1004], "2026-12-21")
+        self.run_source(self.item)
+        path = self.store.object(self.run_state("kev")["ids"])
+        path.chmod(0o644)
+        path.write_text("")
+        self.serve([1000, 1001, 1002], "2026-12-22")
+        self.assertFails(self.item, "이전보다 건수가 적음")
+
+    def test_lost_original_of_an_older_run_does_not_force_collection(self):
+        first = self.serve([1000, 1001, 1002], "2026-12-20")
+        self.run_source(self.item)
+        self.serve([1000, 1001, 1002, 1003], "2026-12-21")
+        self.run_source(self.item)
+        self.store.object(first).unlink()
+        self.web.requests.clear()
+        self.assertTrue(self.run_source(self.item, force=False))
+        self.assertEqual(self.web.requests, [])
+
+    def test_unencodable_reason_is_still_logged(self):
+        self.store.log(source="kev", result="failed", reason="\ud800")
+        self.assertEqual(json.loads((self.root / "state/log.jsonl").read_text())["reason"], "\ud800")
+
     def test_clean_keeps_three_runs_and_unknown_objects(self):
         digests = []
         for day in range(20, 25):
@@ -500,6 +525,13 @@ class MainTest(Base):
         with mock.patch("shutil.disk_usage", return_value=mock.Mock(free=1)):
             self.assertEqual(self.main("kev"), 2)
         self.assertIn("공간이 부족", self.logged()["reason"])
+        self.main("--status")
+        self.assertIn("실행하지 못함", self.output)
+        self.assertIn("공간이 부족", self.output)
+        self.assertEqual(self.main("kev"), 0, self.output)
+        self.main("--status")
+        self.assertNotIn("공간이 부족", self.output)
+        self.web.requests.clear()
         with open(self.root / "sources.json", "a") as file:
             file.write(" ")
         self.assertEqual(self.main("kev"), 2)
@@ -522,10 +554,16 @@ class CurationTest(Base):
                     {"source": "kev", "check": "id_removed", "ids": []} | common,
                     {"source": "kev", "check": "id_removed", "ids": "CVE-1"} | common, "x",
                     {"source": "kisa", "check": "kisa_missing", "ids": ["73321"]} | common,
-                    {"source": "kev", "check": "id_removed", "ids": ["x"]} | common | {"url": ""}):
+                    {"source": "kev", "check": "id_removed", "ids": ["x"]} | common | {"url": ""},
+                    {"source": "KEV", "check": "id_removed", "ids": ["x"]} | common,
+                    {"source": ["kev"], "check": "id_removed", "ids": ["x"]} | common):
             self.write("overrides.json", [bad])
             with self.assertRaises(collect.Fail):
                 collect.load_curation(self.root)
+        self.write("overrides.json", [])
+        self.write("rebaseline.json", [{"source": "kev", "key": ["records"], "from": 2, "to": 1} | common])
+        with self.assertRaises(collect.Fail):
+            collect.load_curation(self.root)
 
     def test_uncommitted_config_is_refused(self):
         run = lambda *a: subprocess.run(["git", "-C", self.root, "-c", "user.name=t", "-c", "user.email=t@example.com", *a],
@@ -639,6 +677,7 @@ class CvelistTest(Base):
         self.assertFails(self.item, "cvelist와 NVD의 CVE가 2건 다름")
         self.write("nvd", {"runs": [run | {"checkedAt": "2026-11-01T00:00:00+00:00"}], "max": {}})
         self.assertTrue(self.run_source(self.item), self.errors)            # 시점이 멀면 비교할 수 없다
+        self.assertIn("맞춰 보지 못함", self.output)
 
     def test_lost_id_and_older_update(self):
         self.serve()
@@ -949,9 +988,48 @@ class GitTest(Base):
         with self.store.lock(), contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(collect.verify(self.store), 1)
         self.assertFalse(repository.exists())
-        self.assertTrue(self.run_source(self.item, force=False), self.errors)       # 간격 안이어도 다시 받는다
+        self.assertEqual(len(list(self.root.glob("raw/quarantine/objects/*/rustsec/HEAD"))), 2)     # 지우지 않고 옮긴다
+        hidden = self.upstream.rename(self.root / "hidden")
+        self.assertFails(self.item, "fetch 실패")
+        hidden.rename(self.upstream)
+        self.assertTrue(self.run_source(self.item, force=False), self.errors)       # 간격 안이고 폴더가 있어도 다시 받는다
+        self.assertEqual(self.run_state("rustsec")["checkedAt"], self.now.isoformat())
+        self.assertTrue((repository / "refs/koda/pinned").is_file())
         with self.store.lock(), contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(collect.verify(self.store), 0)
+
+    def test_verify_does_not_blame_the_repository_for_a_broken_git(self):
+        self.commit("RUSTSEC-2020-0001")
+        self.assertTrue(self.run_source(self.item), self.errors)
+        (self.root / "bin").mkdir()
+        (self.root / "bin/git").write_text("#!/bin/sh\nexit 69\n")
+        (self.root / "bin/git").chmod(0o755)
+        with self.store.lock(), mock.patch.dict(os.environ, PATH=str(self.root / "bin")), self.assertRaises(collect.Fail):
+            collect.verify(self.store)
+        self.assertTrue((self.root / "raw/git/rustsec/refs/koda/pinned").is_file())
+
+    def test_broken_repository_does_not_reach_the_outer_one(self):
+        subprocess.run(["git", "init", "-q", self.root], check=True)
+        self.commit("RUSTSEC-2020-0001")
+        self.assertTrue(self.run_source(self.item), self.errors)
+        (self.root / "raw/git/rustsec/HEAD").write_text("")
+        self.assertFails(self.item, "not a git repository")
+        self.assertFalse((self.root / ".git/refs/koda").exists())
+        with self.store.lock(), contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(collect.verify(self.store), 1)
+        self.assertTrue(self.run_source(self.item, force=False), self.errors)
+
+    def test_github_wording_for_an_empty_shallow_range(self):
+        self.commit("RUSTSEC-2020-0001")
+        self.assertTrue(self.run_source(self.item), self.errors)
+        real = collect.git
+
+        def git(folder, *arguments, **options):
+            if any(value.startswith("--shallow-since") for value in arguments):
+                raise collect.Fail("git fetch 실패: fatal: error processing shallow info: 4")
+            return real(folder, *arguments, **options)
+        with mock.patch.object(collect, "git", git):
+            self.assertTrue(self.run_source(self.item), self.errors)
 
     def test_options_block_proxy_and_redirect(self):
         for option in ("http.proxy=", "http.followRedirects=false", "transfer.fsckObjects=true", "protocol.allow=never", "credential.helper="):
@@ -986,7 +1064,8 @@ class GitTest(Base):
         with mock.patch.dict(os.environ, poison), mock.patch("subprocess.run", wraps=subprocess.run) as run:
             self.assertTrue(self.run_source(self.item), self.errors)
         for call in run.call_args_list:
-            self.assertEqual(set(call.kwargs["env"]), {"PATH", "HOME", "LC_ALL", "GIT_CONFIG_NOSYSTEM", "GIT_CONFIG_GLOBAL", "GIT_TERMINAL_PROMPT"})
+            self.assertEqual(set(call.kwargs["env"]), {"PATH", "HOME", "LC_ALL", "GIT_CONFIG_NOSYSTEM", "GIT_CONFIG_GLOBAL", "GIT_TERMINAL_PROMPT",
+                                                        "GIT_CEILING_DIRECTORIES"})
 
     def test_ghsa(self):
         item = source("ghsa", git=self.item["git"], baseline={"records": 1})
@@ -1006,7 +1085,7 @@ class KisaTest(Base):
         super().setUp()
         self.item = source("kisa", boards=[{"id": "B0000133", "name": "보안공지", "menuNo": "205020"}], maxMissing=2, maxBodyFailed=2,
                            baseline={"B0000133": 1})
-        self.posts, self.broken, self.views = {}, {}, 0
+        self.posts, self.broken, self.views, self.image = {}, {}, 0, b"PNG"
         self.web.open = self.answer
         self.extra = {}
 
@@ -1038,7 +1117,9 @@ class KisaTest(Base):
             if query["nttId"] in self.broken:
                 return Response("<!-- 시스템 에러 -->".encode(), "text/html")
             return Response(self.view_html(query["nttId"]).encode(), "text/html")
-        return Response(b"PNG", "image/png")
+        if self.image is None:
+            raise urllib.error.HTTPError(url, 404, "x", Message(), io.BytesIO())
+        return Response(self.image, "image/png")
 
     def index(self, number):
         return self.store.read("kisa-index")["posts"][f"B0000133/{number}"]
@@ -1209,7 +1290,7 @@ class KisaTest(Base):
         self.later(days=31)
         with mock.patch.object(self.store, "write", wraps=self.store.write) as write:
             self.assertTrue(self.run_source(self.item), self.errors)
-        self.assertEqual(sum(call.args[0] == "kisa-index" for call in write.call_args_list), 3)      # 처음, 100건째, 끝
+        self.assertEqual(sum(call.args[0] == "kisa-index" for call in write.call_args_list), 4)      # 처음, 100건째, 받기 끝, 원본 확인 뒤
         viewed = [url.rpartition("=")[2] for url in self.web.requests if "view.do" in url]
         self.assertEqual(viewed[:2], ["1", "300"])
 
@@ -1269,6 +1350,44 @@ class KisaTest(Base):
         self.assertTrue(self.run_source(self.item))
         self.assertEqual([image["former"] for image in self.index(1)["images"]], [True, True])
         self.assertIn(images[0]["sha256"], self.store.referenced(self.store.runs()))
+
+    def test_lost_image_is_recorded_and_restored(self):
+        for image in (None, b"OTHER"):
+            with self.subTest(image=image):
+                self.image = b"PNG"
+                self.add(1, body=f'글<img src="/utl/web/imageSrc.do?path={image}">')
+                self.assertTrue(self.run_source(self.item), self.errors)
+                self.later(days=31)
+                self.assertTrue(self.run_source(self.item), self.errors)
+                digest = sha(b"PNG")
+                backup = self.store.object(digest).rename(self.root / "backup")
+                self.image = image
+                self.later(minutes=1)
+                self.assertTrue(self.run_source(self.item, force=False), self.errors)
+                old = next(item for item in self.index(1)["images"] if item.get("sha256") == digest)
+                self.assertTrue(old["former"] and old["lost"])
+                self.assertIn("손상되어 잃은 원본", self.output)
+                backup.rename(self.store.object(digest))                # 백업에서 되돌림
+                self.later(minutes=1)
+                self.assertTrue(self.run_source(self.item), self.errors)
+                self.assertNotIn("잃은 원본", self.output)
+                self.assertIn(digest, self.store.referenced(self.store.runs()))
+
+    def test_lost_original_of_a_deleted_post_is_settled(self):
+        self.add(1, 2, 3)
+        self.run_source(self.item)
+        del self.posts["3"]
+        for _ in range(2):
+            self.later(days=1, minutes=1)
+            self.run_source(self.item)
+        self.assertEqual(self.index(3)["state"], "deleted")
+        self.store.object(self.index(3)["originals"][0]["sha256"]).unlink()
+        self.later(minutes=1)
+        self.assertTrue(self.run_source(self.item, force=False), self.errors)
+        self.assertIn("손상되어 잃은 원본: B0000133/3", self.output)
+        self.later(minutes=1)
+        self.assertTrue(self.run_source(self.item, force=False))
+        self.assertEqual(self.web.requests, [])                         # 확정됐으므로 다시 건너뛴다
 
     def test_lost_original_is_recorded_once(self):
         self.add(1)
