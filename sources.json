@@ -1,6 +1,6 @@
 {
   "formatVersion": 1,
-  "measuredAt": "2026-12-23",
+  "measuredAt": "2026-12-24",
   "status": "koda-vuln-data 저장소에서 관리한다. 수집기(collect.py)는 커밋된 파일만 쓴다",
   "http": {
     "userAgent": "vulnerability-data-collector",
@@ -289,6 +289,60 @@
         "redistribution": true,
         "notice": "사본에 MITRE 저작권 표시와 이용조건을 함께 싣는다",
         "checked": "2026-12-23"
+      }
+    },
+    {
+      "id": "debian",
+      "publisher": "Debian 보안팀",
+      "stage": 2,
+      "required": false,
+      "url": "https://www.debian.org/security/oval/oval-definitions-{release}.xml.bz2",
+      "releases": {"bookworm": "12", "trixie": "13"},
+      "allow": [
+        {"host": "www.debian.org", "pathPrefix": "/security/oval/"}
+      ],
+      "integrity": "bzip2 CRC, 끝까지 파싱, DTD·엔터티 선언 없음, 정의마다 배포판·제목·검사 문장의 모양 일치, CVE와 패키지의 짝 중복 없음",
+      "monotonicSignal": "배포판별 generator timestamp",
+      "dataDate": "배포판별 generator timestamp 가운데 가장 이른 것(UTC로 읽음. 뒤에 붙은 -04:00은 생성기의 고정 글자)",
+      "maxBytes": 134217728,
+      "maxUnpackedBytes": 1073741824,
+      "freshness": {"basis": "dataDate", "maxAgeDays": 3},
+      "minIntervalHours": 20,
+      "baseline": {"records": 136870},
+      "terms": {
+        "status": "confirmed",
+        "license": "MIT(Expat) 또는 GPL-2 이상 중 선택(Debian 웹사이트의 2012-01-25 이후 자료)",
+        "url": "https://www.debian.org/license",
+        "redistribution": true,
+        "notice": "Copyright © Software in the Public Interest, Inc. 등 웹사이트 저작권 표시와 MIT 조건문을 함께 싣는다. OVAL 파일에 따로 적힌 라이선스는 없어 웹사이트 조건을 따른다",
+        "checked": "2026-12-24"
+      }
+    },
+    {
+      "id": "alpine",
+      "publisher": "Alpine Linux",
+      "stage": 2,
+      "required": false,
+      "url": "https://secdb.alpinelinux.org/",
+      "releases": ["v3.22", "v3.23", "v3.24", "v3.25"],
+      "repositories": ["main", "community"],
+      "allow": [
+        {"host": "secdb.alpinelinux.org", "pathPrefix": "/"}
+      ],
+      "integrity": "받기 전후의 last-update가 같음, 파일 안의 배포판·저장소 이름 일치, 패키지 이름 중복 없음, 항목의 모양 일치",
+      "monotonicSignal": "last-update",
+      "dataDate": "last-update",
+      "maxBytes": 33554432,
+      "freshness": {"basis": "dataDate", "maxAgeDays": 14},
+      "minIntervalHours": 20,
+      "baseline": {"records": 45518},
+      "terms": {
+        "status": "confirmed",
+        "license": "CC-BY-SA-4.0",
+        "url": "https://secdb.alpinelinux.org/license.txt",
+        "redistribution": true,
+        "notice": "Alpine Linux 출처, 라이선스와 원문 링크, 바꾼 값이라는 표시(derivation). 이 출처에서 만든 부분은 같은 라이선스(CC-BY-SA-4.0)로 배포해야 한다",
+        "checked": "2026-12-24"
       }
     }
   ]

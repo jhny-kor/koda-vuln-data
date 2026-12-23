@@ -1,4 +1,5 @@
 """수집기 시험. python3 -m unittest -v  (네트워크를 쓰지 않는다)"""
+import bz2
 import contextlib
 import gzip
 import hashlib
@@ -891,6 +892,67 @@ class SmallSourcesTest(Base):
             warnings.simplefilter("ignore")
             serve(["GO-2020-0001", "GO-2020-0002"], [("ID/GO-2020-0002.json", body("GO-2020-0002", "UNREVIEWED"))])
         self.assertFails(item, "같은 경로가 두 번")
+
+
+    @staticmethod
+    def definition(title="CVE-2026-0001 a", test=None, kind="vulnerability", number="12", count=1):
+        test = f'<criterion comment="{test or title.partition(" ")[2]} DPKG is earlier than 1.0-1"/>' * count
+        return (f'<definition class="{kind}"><metadata><title>{title}</title><affected><platform>Debian GNU/Linux {number}</platform>'
+                f'</affected></metadata><criteria><criterion comment="all architecture"/><criteria>{test}</criteria></criteria></definition>')
+
+    def debian(self, *items, made="2026-12-22T19:26:10.188-04:00", head="", other=None):
+        item = source("debian", baseline={"records": 1})
+        for release, number, body in (("bookworm", "12", items), ("trixie", "13", other or [self.definition(number="13")])):
+            made = made if number == "12" else made.replace("T19", "T20")       # 가장 이른 시각이 기준일
+            text = (f'<?xml version="1.0"?>{head}<oval_definitions xmlns="urn:x" xmlns:o="urn:y"><generator><o:timestamp>{made}</o:timestamp>'
+                    f'</generator><definitions>{"".join(body)}</definitions></oval_definitions>')
+            self.web.pages[item["url"].format(release=release)] = \
+                lambda text=text: Response(bz2.compress(text.encode()), "application/x-bzip2")
+        return item
+
+    def test_debian(self):
+        make = self.definition
+        self.assertTrue(self.run_source(self.debian(make(), make("CVE-2026-0001 b", "b-data"), make("DSA-1-1 a", kind="patch"))), self.errors)
+        run = self.run_state("debian")
+        self.assertEqual(run["counts"], {"records": 3, "bookworm": 2, "trixie": 1})
+        self.assertEqual(run["dataDate"], "2026-12-22T19:26:10+00:00")      # 뒤의 -04:00은 시간대가 아니다
+        self.assertEqual(run["warnings"], ["bookworm: 제목과 검사 대상이 다른 정의: CVE-2026-0001 b / b-data"])
+        for items, text in (([make(), make()], "정의가 겹침"), ([make(number="13")], "배포판이 다름"), ([make("DSA-1-1 a", kind="patch")], "정의가 없음"),
+                            ([make(count=0)], "모양이 다름"), ([make(count=2)], "모양이 다름"), ([make(kind="inventory")], "모양이 다름"),
+                            ([make("CVE-2026-0001", "a")], "모양이 다름"), ([make("TEMP-1 a")], "모양이 다름")):
+            self.assertFails(self.debian(*items), text)
+        self.assertFails(self.debian(make(), other=["x"]), "trixie: 정의가 없음")
+        self.assertFails(self.debian(make(), make("CVE-2026-0002 a"), made="2026-12-23T19:26:10Z"), "표기가 바뀜")
+        self.assertFails(self.debian(make(), make("CVE-2026-0002 a"), made="2026-12-21T19:26:10.188-04:00"), "bookworm가 과거로")
+        self.assertFails(self.debian(make(), head="<!DOCTYPE x>"), "DTD")
+        self.assertFails(self.debian(make()) | {"maxUnpackedBytes": 10}, "상한을 넘음")
+        item = self.debian(make())
+        self.web.pages[item["url"].format(release="trixie")] = lambda: Response(bz2.compress(b"<oval_definitions/>")[:-4], "application/x-bzip2")
+        self.assertFails(item, "EOFError")
+
+    def alpine(self, packages=None, stamps=("1798059562",), **changes):
+        item = source("alpine", baseline={"records": 1}, releases=["v3.22"], repositories=["main"])
+        packages = packages or [{"pkg": {"name": "a", "secfixes": {"1.0-r0": ["CVE-2026-0001 XSA-1", "CVE-2026-0002"], "0": ["CVE-2026-0003"]}}}]
+        body = json.dumps({"distroversion": "v3.22", "reponame": "main", "packages": packages} | changes).encode()
+        self.web.pages = {item["url"] + "last-update": [lambda stamp=stamp: Response(stamp.encode() + b"\n", "application/octet-stream") for stamp in stamps],
+                          item["url"] + "v3.22/main.json": lambda: Response(body)}
+        return item
+
+    def test_alpine(self):
+        self.assertTrue(self.run_source(self.alpine()), self.errors)
+        run = self.run_state("alpine")
+        self.assertEqual(run["counts"], {"records": 3, "v3.22/main": 3})
+        self.assertEqual(run["dataDate"], "2026-12-23T20:59:22+00:00")
+        self.assertEqual([file["name"] for file in run["files"]], ["last-update", "v3.22-main.json"])
+        package = {"pkg": {"name": "a", "secfixes": {"1-r0": ["CVE-2026-0001"]}}}
+        self.assertFails(self.alpine(stamps=("1798059562", "1798059563")), "자료가 바뀜")
+        self.assertFails(self.alpine(stamps=("1798059561",)), "과거로 돌아감")
+        self.assertFails(self.alpine(stamps=("<html>",)), "last-update의 모양")
+        self.assertFails(self.alpine([package, package]), "없거나 겹침")
+        self.assertFails(self.alpine(distroversion="v3.23"), "배포판이나 저장소")
+        self.assertFails(self.alpine(reponame="community"), "배포판이나 저장소")
+        for bad in ([], {"1-r0": []}, {"1-r0": "CVE-2026-0001"}, {"1-r0": [None]}, {"1-r0": [""]}):
+            self.assertFails(self.alpine([{"pkg": {"name": "a", "secfixes": bad}}]), "항목의 모양")
 
 
 class GitTest(Base):

@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import argparse
+import bz2
 import codecs
 import csv
 import fcntl
@@ -632,12 +633,16 @@ def epss(context: Context) -> dict:
     return {"files": [path], "signal": {"signal": scored}, "dataDate": scored, "counts": {"records": len(seen)}}
 
 
-def catalog(raw: bytes, root_name: str, groups: dict[str, tuple[str, str]]) -> tuple[ET.Element, dict]:
+def parse_xml(raw: bytes, root_name: str) -> ET.Element:
     text = raw.decode("utf-8")
     need("\0" not in text and "<!DOCTYPE" not in text and "<!ENTITY" not in text, "DTD나 엔터티 선언이 있음")
     root = ET.fromstring(raw)
     need(root.tag.rpartition("}")[2] == root_name, f"최상위 요소가 다름: {root.tag}")
-    counts = {}
+    return root
+
+
+def catalog(raw: bytes, root_name: str, groups: dict[str, tuple[str, str]]) -> tuple[ET.Element, dict]:
+    root, counts = parse_xml(raw, root_name), {}
     for key, (group, item) in groups.items():
         found = [element.attrib["ID"] for element in root.findall(f"{{*}}{group}/{{*}}{item}")]
         need(found, f"{group}/{item} 요소가 없음(스키마가 바뀌었는지 확인)")
@@ -682,6 +687,71 @@ def go(context: Context) -> dict:
          "색인과 보고서의 ID·수정 시각이 다름")
     return {"files": [path], "signal": {"signal": modified}, "dataDate": modified,
             "counts": {"records": len(bodies), "reviewed": reviewed, "unreviewed": len(bodies) - reviewed}}
+
+
+def debian(context: Context) -> dict:
+    """배포판마다 OVAL 파일 하나. CVE와 원본 패키지의 짝마다 정의 하나."""
+    source, files, counts, signal, warnings = context.source, [], {}, {}, []
+    for release, number in source["releases"].items():
+        path = context.fetch(source["url"].format(release=release), f"oval-definitions-{release}.xml.bz2")
+        with bz2.open(path) as file:
+            raw = file.read(source["maxUnpackedBytes"] + 1)
+        need(len(raw) <= source["maxUnpackedBytes"], "압축을 푼 크기가 상한을 넘음")
+        root, seen = parse_xml(raw, "oval_definitions"), set()
+        # 생성기는 UTC 시각 뒤에 고정 글자 '.188-04:00'을 붙인다. 시간대로 읽으면 4시간이 어긋난다.
+        made = re.fullmatch(r"(\S{19})\.188-04:00", root.findtext("{*}generator/{*}timestamp", ""))
+        need(made, f"{release}: 만든 시각의 표기가 바뀜")
+        for item in root.iterfind("{*}definitions/{*}definition"):
+            title, kind = item.findtext("{*}metadata/{*}title", ""), item.get("class")
+            need(item.findtext("{*}metadata/{*}affected/{*}platform") == f"Debian GNU/Linux {number}",
+                 f"{release}: 배포판이 다름: {title}")
+            if kind == "patch":             # DSA. 같은 내용이 CVE 정의에 있다
+                continue
+            cve, _, package = title.partition(" ")
+            tests = [found[1] for node in item.iterfind(".//{*}criterion")
+                     if (found := re.fullmatch(r"(\S+) DPKG is earlier than \S+", node.get("comment", "")))]
+            need(kind == "vulnerability" and CVE.fullmatch(cve) and package and len(tests) == 1, f"{release}: 정의의 모양이 다름: {title}")
+            if tests != [package]:          # 한 권고가 두 패키지를 고치면 생성기가 섞는다. 빌더는 검사 대상을 믿는다
+                warnings.append(f"{release}: 제목과 검사 대상이 다른 정의: {title} / {tests[0]}")
+            need(title not in seen, f"{release}: 정의가 겹침: {title}")
+            seen.add(title)
+        need(seen, f"{release}: 정의가 없음")
+        files.append(path)
+        counts[release], signal[release] = len(seen), utc(made[1])
+    return {"files": files, "signal": signal, "dataDate": min(signal.values()), "warnings": warnings,
+            "counts": {"records": sum(counts.values())} | counts}
+
+
+def alpine(context: Context) -> dict:
+    """배포판과 저장소마다 파일 하나. 원본 패키지별로 고친 버전과 취약점 ID가 있다."""
+    source, files, counts = context.source, [], {}
+
+    def updated() -> tuple[Path, str]:
+        path = context.fetch(source["url"] + "last-update", "last-update")
+        text = path.read_text(encoding="ascii").strip()
+        need(re.fullmatch(r"\d{10}", text), f"last-update의 모양이 다름: {text[:40]!r}")
+        return path, datetime.fromtimestamp(int(text), UTC).isoformat(timespec="seconds")
+
+    first, day = updated()
+    for release in source["releases"]:
+        for repository in source["repositories"]:
+            name = f"{release}/{repository}"
+            path = context.fetch(f"{source['url']}{name}.json", f"{release}-{repository}.json")
+            data = json.loads(path.read_bytes())
+            need((data["distroversion"], data["reponame"]) == (release, repository), f"{name}: 배포판이나 저장소가 다름")
+            fixes = {item["pkg"]["name"]: item["pkg"]["secfixes"] for item in data["packages"]}
+            need(fixes and len(fixes) == len(data["packages"]), f"{name}: 패키지가 없거나 겹침")
+            for package, versions in fixes.items():
+                need(isinstance(versions, dict) and all(
+                    isinstance(ids, list) and ids and all(isinstance(item, str) and item for item in ids)
+                    for ids in versions.values()), f"{name}: 항목의 모양이 다름: {package}")
+            files.append(path)
+            counts[name] = sum(len(ids) for versions in fixes.values() for ids in versions.values())
+    last, again = updated()
+    need(again == day, "받는 동안 자료가 바뀜")
+    context.received.pop(last)
+    return {"files": [first, *files], "signal": {"signal": day}, "dataDate": day,
+            "counts": {"records": sum(counts.values())} | counts}
 
 
 # ── Git 출처 ──────────────────────────────────────────────────────────────
@@ -1066,6 +1136,7 @@ def kisa(context: Context) -> dict:
 
 
 COLLECT = {"cvelist": cvelist, "nvd": nvd, "kev": kev, "epss": epss, "cwe": cwe, "capec": capec, "go": go,
+           "debian": debian, "alpine": alpine,
            "ghsa": git_source, "rustsec": git_source, "kisa": kisa}
 
 
