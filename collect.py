@@ -399,8 +399,7 @@ def accept(context: Context, result: dict, commit: str) -> dict:
         retired = context.state.get("retired", [])
     for dropped in runs[:-KEEP_RUNS]:
         retired += [sha for sha in [dropped.get("ids"), *(file["sha256"] for file in dropped["files"])] if sha]
-    best = best | {"records": max(records, best.get("records", 0))}
-    best |= {key: max(value, best.get(key, value)) for key, value in signal.items()}
+    best = best | signal | {"records": max(records, best.get("records", 0))}       # signal은 위에서 이전 이상임을 확인함
     if "git" in result:
         best["commit"] = result["git"]["commit"]
     store.write(name, {"runs": runs[-KEEP_RUNS:], "max": best, "retired": retired})
