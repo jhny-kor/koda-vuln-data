@@ -105,7 +105,7 @@ CREATE TABLE issue (
 );
 CREATE INDEX issue_subject ON issue(subject, kind);
 
--- 원문에 식별자 없이 이름으로만 적힌 제품. 다른 규칙으로 이어진 뒤에도 남긴다
+-- 원문에 이름으로만 적혔거나 적힌 식별자로 제품을 정할 수 없는 제품. 규칙이나 대응표로 이어진 뒤에도 남긴다
 CREATE TABLE named_product (
   name_key TEXT NOT NULL,
   vendor_key TEXT NOT NULL,  -- 공급자 이름이 없으면 ''
