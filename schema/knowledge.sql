@@ -89,7 +89,7 @@ CREATE INDEX claim_record ON claim(record);
 -- 번호를 ID로 되돌린 주장. claim-value.schema.json은 이 모양을 검사한다.
 CREATE VIEW claim_row AS
 SELECT c.n, s.id AS subject, c.predicate, o.id AS object, c.value, c.asserter, c.derivation,
-       r.id AS record_id, c.locator, r.state, f.sha256, f.logical_path
+       r.id AS record_id, c.locator, r.locator AS record_locator, r.state, f.sha256, f.logical_path
 FROM claim c JOIN entity s ON s.n = c.subject LEFT JOIN entity o ON o.n = c.object
      JOIN record r ON r.n = c.record JOIN source_file f ON f.n = r.file;
 
@@ -97,7 +97,7 @@ CREATE TABLE issue (
   n INTEGER PRIMARY KEY,
   kind TEXT NOT NULL CHECK (kind IN (
     'conflict_fixed','conflict_verdict','conflict_severity','conflict_identity',
-    'alias_rejected','lint','not_evaluable','unlinked','dangling_id',
+    'alias_rejected','lint','dangling_id',
     'attachment_unavailable','source_lag','quarantined')),
   subject INTEGER NOT NULL REFERENCES entity,
   predicate TEXT NOT NULL,

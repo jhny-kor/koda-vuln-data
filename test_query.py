@@ -1,0 +1,270 @@
+"""조회 명령. test_build의 작은 저장소로 만든 빌드에 대고 확인한다."""
+import contextlib
+import io
+import json
+import re
+import shutil
+import sqlite3
+import tempfile
+import unittest
+from datetime import timedelta
+from pathlib import Path
+
+import collect
+import knowledge_query as kq
+import knowledge_versions as kv
+from test_build import BRACE, HERE, NOW, Base
+
+LOG4J = "pkg:maven/org.apache.logging.log4j/log4j-core"
+XORG = "pkg:deb/debian/xorg-server@2:21.1.7-3+deb12u{}?distro=debian-12"
+
+
+class QueryTest(Base):
+    def setUp(self):
+        self.build = self.open()
+
+    def open(self, now=NOW, folder=None):
+        build = kq.Build(folder or self.folder, now)
+        self.addCleanup(build.close)
+        return build
+
+    def run_main(self, *arguments):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = kq.main([str(self.folder), *arguments])
+        return code, out.getvalue(), err.getvalue()
+
+    def judge(self, purl, build=None):
+        return {x["id"]: x for x in kq.by_package(build or self.build, purl)["vulnerabilities"]}
+
+    def text(self, purl, build=None):
+        build = build or self.build
+        return "\n".join(kq.show_package(build, kq.find(build, purl)))
+
+    def copy(self, change):
+        """빌드를 고친 사본. 매니페스트의 해시도 맞춘다."""
+        folder = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, folder)
+        for name in ("knowledge.db", "build-manifest.json"):
+            shutil.copy(self.folder / name, folder / name)
+        with contextlib.closing(sqlite3.connect(folder / "knowledge.db")) as db, db:
+            db.execute(change)
+        manifest = self.manifest | {"files": {"knowledge.db": collect.file_sha(folder / "knowledge.db")}}
+        (folder / "build-manifest.json").write_text(json.dumps(manifest))
+        return folder
+
+    def test_queries_are_the_ones_in_the_specification(self):
+        spec = (HERE / "vulnerability-data-spec-ko.md").read_text(encoding="utf-8").split("\n## 9. ")[1].split("\n## 10. ")[0]
+        self.assertEqual(sorted(re.findall(r"```sql\n(.*?)```", spec, re.DOTALL)), sorted(kq.SPEC_QUERIES))
+
+    def test_kinds_of_input(self):
+        for text, want in {"cve-2021-44228": ("id", "CVE-2021-44228"), "ghsa-JFH8-c2jp-5v3q": ("id", "GHSA-jfh8-c2jp-5v3q"),
+                           "kisa-b0000133-2": ("id", "KISA-B0000133-2"), "CVE-1999-0001": ("id", "CVE-1999-0001"), "cwe-502": ("id", "CWE-502"),
+                           " log4j ": ("name", "log4j"), "CVE-2021": ("name", "CVE-2021"), f"{LOG4J}@2": ("package", f"{LOG4J}@2")}.items():
+            self.assertEqual(kq.classify(self.build, text), want, text)
+        for text in ("pkg:npm", "  ", "pkg:/x"):
+            self.assertRaises(kq.Refused, kq.classify, self.build, text)
+
+    def test_exit_codes(self):
+        self.assertEqual([self.run_main(*x)[0] for x in (["CVE-2021-44228"], ["CVE-2021-44228", "CVE-1999-0001"], ["pkg:npm/nothing@1"],
+                                                         ["없는이름"], ["pkg:npm", "CVE-1999-0001"])], [0, 1, 1, 1, 2])
+        for text in ("CVE-1999-0001", "pkg:npm/nothing@1", "없는이름"):
+            self.assertIn("영향 없음이라는 뜻이 아님", self.run_main(text)[1])
+
+    def test_changed_file_is_not_opened(self):
+        folder = self.copy("UPDATE claim SET derivation = 'verbatim' WHERE n = 1")
+        self.open(folder=folder)
+        with open(folder / "knowledge.db", "r+b") as file:
+            file.seek(-1, 2)
+            file.write(b"\x01")
+        with self.assertRaisesRegex(kq.Refused, "다름. 열지 않음"):
+            kq.Build(folder)
+        (folder / "build-manifest.json").unlink()
+        self.assertRaises(kq.Refused, kq.Build, folder)
+
+    def test_other_schema_and_comparator(self):
+        folder = self.copy("UPDATE meta SET value = '2.0' WHERE key = 'schema_version'")
+        self.assertRaisesRegex(kq.Refused, "스키마 버전: 2.0", kq.Build, folder)
+        build = self.open(folder=self.copy("UPDATE meta SET value = '0' WHERE key = 'comparator_vectors_sha256'"))
+        self.assertEqual({x["result"] for x in self.judge(f"{LOG4J}@2.10.0", build).values()}, {None})
+        text = self.text(f"{LOG4J}@2.10.0", build)
+        self.assertIn("비교기가 빌드와 달라 판정하지 않고", text)
+        self.assertIn("GitHub: 2.13.0 이상 2.15.0 미만 영향", text)
+
+    def test_one_package_split_into_several_ranges(self):
+        for version, want in {"2.10.0": "affected", "2.12.2": "unaffected", "2.3.1": "unaffected", "2.15.0": "unaffected"}.items():
+            found = self.judge(f"{LOG4J}@{version}")["CVE-2021-44228"]
+            self.assertEqual((found["result"], [x["asserter"] for x in found["units"]]), (want, ["github"]), version)
+        self.assertIsNone(self.judge(LOG4J)["CVE-2021-44228"]["result"])
+        self.assertIn("KISA 제안 버전 cpe:2.3:a:apache:log4j (Apache Log4j): 2.15.0 이상 (KISA)", self.text(f"{LOG4J}@2.10.0"))
+
+    def test_statements_not_used_are_counted_and_same_names_shown(self):
+        found = self.judge(f"{BRACE}@2.1.7")["CVE-2026-13149"]
+        self.assertEqual((found["result"], len(found["unused"]), [x["asserter"][:4] for x in found["same_name"]]), ("unaffected", 1, ["cna:"]))
+        text = self.text(f"{BRACE}@2.1.7")
+        self.assertIn("CVE-2026-13149 영향 없음(GitHub). 판정에 쓰지 않은 제품 진술 1개(CNA)", text)
+        self.assertIn("이름이 같은 진술: CNA juliangruber / brace-expansion (이름만 있음) 5.0.6 이하 영향", text)
+        self.assertIn("KISA 공지에서 언급", text)
+
+    def test_sources_disagree(self):
+        found = self.judge("pkg:golang/example.com/x/v2@v2.2.5")["GHSA-6666-6666-6666"]
+        self.assertEqual((found["result"], {x["asserter"]: x["result"] for x in found["units"]}),
+                         ("affected", {"github": "affected", "go-security": "unaffected"}))
+        text = self.text("pkg:golang/example.com/x/v2@v2.2.5")
+        self.assertIn("영향(GitHub) [출처끼리 충돌]", text)
+        self.assertIn("판정 충돌 pkg:golang/example.com/x/v2 2.2.0: GitHub 영향, Go 영향 없음", text)
+
+    def test_withdrawn_and_shared_advisories(self):
+        self.assertIn("GHSA-4444-4444-4444 철회된 주장만 있음", self.text("pkg:npm/gone@0.5.0"))
+        found = self.judge("pkg:npm/many@1.0.0")
+        self.assertEqual({key: (x["result"], x["shared"]) for key, x in found.items()},
+                         dict.fromkeys(("CVE-2026-2001", "CVE-2026-2002"), ("affected", {"GHSA-5555-5555-5555": 2})))
+        text = "\n".join(kq.show_id(self.build, kq.by_id(self.build, "GHSA-4444-4444-4444")))
+        self.assertIn("철회됨 GHSA-4444-4444-4444: 2026-02-02T00:00:00Z", text)
+        self.assertIn("철회되거나 삭제된 레코드가 적은 제품과 해결 버전", text)
+        self.assertNotIn("  해결 버전\n", text)
+
+    def test_distribution(self):
+        old, new = self.judge(XORG.format(3))["CVE-2026-2001"], self.judge(XORG.format(4))["CVE-2026-2001"]
+        self.assertEqual((old["result"], sorted(x["result"] for x in old["units"])), ("affected", ["affected", "not_evaluable"]))
+        self.assertEqual((new["result"], new["only_if"]), (
+            "unknown", "Debian 12 기본·보안 저장소의 패키지라면 영향 없음(수정 버전 2:21.1.7-3+deb12u3, 2:21.1.7-3+deb12u4)"))
+        self.assertIn("2:21.1.7-3+deb12u4 (Debian 12 xorg-server, DSA-5576-2)", self.text(XORG.format(3)))
+        self.assertIn("DSA-5460-1 [CVE가 적히지 않은 권고] 영향(Debian)", self.text("pkg:deb/debian/curl@7.88.1-10?distro=debian-12"))
+        self.assertIn("CVE-2026-2002 알 수 없음: Debian: 수정 버전 없음(미해결 또는 검토 중)", self.text("pkg:deb/debian/apt@2.6.1?distro=debian-12"))
+        found = self.judge("pkg:apk/alpine/avahi@0.8-r1?distro=alpine-3.22.1")
+        self.assertEqual({key: (x["result"], x["only_if"]) for key, x in found.items()}, {
+            "CVE-2026-2001": ("affected", None), "CVE-2026-2002": ("unknown", "Alpine 3.22 저장소의 패키지라면 영향 없음")})
+        for release in ("debian-sid", "alpine-edge"):
+            text = self.text(f"pkg:deb/debian/apt@2.6.1?distro={release}")
+            self.assertIn("배포판을 알 수 없음", text)
+            self.assertIn("주장 없음", text)
+
+    def test_old_data_hides_not_affected(self):
+        build = self.open(NOW + timedelta(days=400))
+        self.assertTrue(build.old)
+        self.assertIn("CVE-2026-13149 자료 오래됨", self.text(f"{BRACE}@2.1.7", build))
+        for old, stale in ((True, []), (False, ["debian"])):
+            build.old, build.stale = old, stale
+            self.assertIn("CVE-2026-2001 알 수 없음: 자료 오래됨", self.text(XORG.format(4), build))
+        self.assertEqual(self.judge(f"{LOG4J}@2.10.0", build)["CVE-2021-44228"]["result"], "affected")
+        self.assertIn("주의: 오래된 출처", "\n".join(kq.header(build)))
+        self.assertIn("시계 이상", "\n".join(kq.header(self.open(NOW - timedelta(days=400)))))
+
+    def test_informational_advisory_gives_no_verdict(self):
+        found = self.judge("pkg:cargo/rust-crypto@0.2.36")["RUSTSEC-2016-0005"]
+        self.assertEqual((found["result"], found["units"], len(found["informational"])), (None, [], 1))
+        self.assertIn("RUSTSEC-2016-0005 알림만 있음", self.text("pkg:cargo/rust-crypto@0.2.36"))
+
+    def test_cve_shows_every_source(self):
+        code, text, _ = self.run_main("cve-2021-44228")
+        self.assertEqual(code, 0)
+        for part in ("해시 확인됨, 서명은 확인하지 않음", "제목: Apache Log4j2 JNDI", "다른 ID: GHSA-jfh8-c2jp-5v3q", "CVSS 3.1 10.0 HIGH", "KEV) 등재 2021-12-10",
+                     "CWE-502 — CNA", "해석 못 함, 원문", "2.15.0 (GitHub)", "cpe:2.3:a:apache:log4j (Apache Log4j): 2.15.0 이상 (KISA) [이름을 규칙으로 이음]",
+                     "2026-01-02 KISA-B0000133-1", "conflict_severity"):
+            self.assertIn(part, text)
+        self.assertIn("대신 쓸 ID: CVE-2021-44228(CVE Program)", self.run_main("CVE-2026-1002")[1])
+
+    def test_notice_without_a_cve(self):
+        text = self.run_main("KISA-B0000133-2")[1]
+        for part in ("제목: 한컴오피스 보안 업데이트 권고", "번호가 적히지 않은 취약점들", "한컴오피스 2022 (이름만 있음): 12.0.0.2 (KISA)",
+                     "첨부 1개 있음, 원문에서 확인", "attachment_unavailable"):
+            self.assertIn(part, text)
+
+    def test_names(self):
+        text = self.run_main("한컴")[1]
+        self.assertIn("이름만 있음 1개\n    한컴오피스 2022 (레코드 1건)", text)
+        text = self.run_main("한컴오피스 2022")[1]      # 완전히 같은 것이 하나뿐이면 내용까지
+        self.assertIn("12.0.0.2 (KISA)", text)
+        self.assertIn("공지 2026-01-02 KISA-B0000133-2", text)
+        found = kq.by_name(self.build, "apache log4j")  # 규칙으로 이어진 이름은 두 조회에 모두 나오므로 목록만
+        self.assertEqual(([x["name"] for x in found["linked"]], [x["name"] for x in found["named"]], found["subjects"]),
+                         (["apache log4j"], ["apache log4j", "apache log4j2"], None))
+
+    def test_quarantined_record_makes_it_unknown(self):
+        change = """INSERT INTO issue SELECT 1 + (SELECT max(n) FROM issue), 'quarantined', entity, '', '{"record_id": "x", "reason": "y"}'
+                    FROM identifier WHERE value = 'CVE-2026-13149'"""
+        build = self.open(folder=self.copy(change))
+        self.assertIn("CVE-2026-13149 알 수 없음: 격리된 레코드 있음(1건)", self.text(f"{BRACE}@2.1.7", build))
+        self.assertIn("CVE-2026-13149 영향(GitHub)", self.text(f"{BRACE}@2.1.0", build))
+
+    def test_control_characters_never_reach_the_terminal(self):
+        _, text, _ = self.run_main("CVE-2026-13149")
+        self.assertIn(r"제목: brace \x1b[31m\u202e", text)
+        self.assertTrue(all(c.isprintable() or c == "\n" for c in text))
+        _, text, _ = self.run_main("CVE-2026-13149", "--json")
+        self.assertTrue(text.isascii())
+
+    def test_json_has_the_place_in_the_original(self):
+        data = json.loads(self.run_main("CVE-2021-44228", f"{LOG4J}@2.10.0", "log4j", "--json")[1])
+        self.assertEqual((data["build"]["signature_checked"], len(data["results"])), (False, 3))
+        claim = next(x for x in data["results"][0]["claims"] if x["asserter"] == "nist-nvd" and x["predicate"] == "product_status")
+        self.assertEqual((claim["record_id"], claim["logical_path"], claim["record_locator"], claim["locator"]), (
+            "nvd:CVE-2021-44228", "nvd-2026.json.gz", ["/vulnerabilities/0/cve"], ["/configurations/0/nodes/0/cpeMatch/0"]))
+        self.assertTrue(self.mini.store.object(claim["sha256"]).is_file())
+
+    def test_conditions_are_shown_with_their_original(self):
+        claims = [x for x in kq.by_id(self.build, "CVE-2021-44228")["claims"] if x["object"] == "cpe:2.3:a:siemens:tool"]
+        self.assertEqual(self.build.condition(claims[0])["operator"], "AND")
+
+    def test_long_lists_say_how_much_was_left_out(self):
+        self.assertEqual(kq.cut(["a", "a", "b", "c"], 2), ["a", "b", "… 1건 줄임(--json으로 모두 보기)"])
+        self.assertEqual(kq.cut("ab", 2), ["a", "b"])
+
+
+class SummaryTest(unittest.TestCase):
+    """설계서 10.5절의 규칙을 하나씩."""
+
+    def claim(self, upper, record="ghsa:1", closure="unaffected", target="purl:pkg:npm/a", **more):
+        SummaryTest.n = getattr(SummaryTest, "n", 0) + 1
+        interval = {"kind": "range", "parseStatus": "ok", "scheme": "npm", "start": None, "startInclusive": None, "upper": upper, "upperKind": "fixed",
+                    "status": "affected", "from": "", "raw": {}}
+        return {"via": "self", "n": self.n, "subject": "vuln:CVE-2026-1000", "predicate": "product_status", "object": target, "asserter": "github",
+                "record_id": record, "derivation": "verbatim", "state": "active", "value": {
+                    "unit": record, "product": None, "scheme": "npm", "closure": closure, "closureAllowed": True, "intervals": [interval]}} | more
+
+    def summary(self, *claims, issues=(), purl="pkg:npm/a@1.5.0"):
+        return kq.summarize(claims, issues, kv.component(purl))
+
+    def test_result(self):
+        affected, unaffected, unknown = self.claim("2.0.0"), self.claim("1.0.0", "ghsa:2"), self.claim("1.0.0", "ghsa:3", "unknown")
+        for claims, want in (((affected, unaffected, unknown), "affected"), ((unaffected,), "unaffected"), ((unaffected, unknown), "unknown"),
+                             ((unknown,), "unknown"), ((), None)):
+            self.assertEqual(self.summary(*claims)["result"], want)
+        self.assertEqual(self.summary(unaffected, issues=[{"kind": "quarantined"}])["result"], "unknown")
+
+    def test_what_is_not_used(self):
+        base = self.claim("1.0.0")
+        for more in ({"via": "mentions"}, {"derivation": "parsed:KISA-GRID+KISA-PRODUCT"}, {"state": "withdrawn"}, {"object": "purl:pkg:npm/b"}):
+            self.assertEqual(self.summary(base, self.claim("2.0.0", "ghsa:2", **more))["result"], "unaffected", more)
+
+    def test_claims_of_one_unit_are_one_statement(self):
+        unit, = self.summary(self.claim("1.0.0"), self.claim("2.0.0"))["units"]
+        self.assertEqual((unit["result"], len(unit["claims"])), ("affected", 2))
+
+    def test_quarantine_hides_the_distribution_hint(self):
+        def hint(*issues):
+            claim = self.claim("1.0-1", target="purl:pkg:deb/debian/a?arch=source&distro=debian-12", asserter="debian")
+            claim["value"]["scheme"] = claim["value"]["intervals"][0]["scheme"] = "deb"
+            return self.summary(claim, issues=issues, purl="pkg:deb/debian/a@1.0-2?distro=debian-12")["only_if"]
+        self.assertIn("패키지라면", hint())
+        self.assertIsNone(hint({"kind": "quarantined"}))
+
+    def test_ranges_in_words(self):
+        value = self.claim("2.0")["value"] | {"closureAllowed": False}
+        value["intervals"][0] |= {"start": "1.0", "startInclusive": False, "upperKind": "lessThanOrEqual"}
+        self.assertEqual(kq.range_text(value), "1.0 초과 2.0 이하 영향; 그 밖은 영향 없음(판정에 쓰지 않음)")
+
+
+class LooseNameTest(unittest.TestCase):
+    def test_component_names(self):
+        for purl, want in {"pkg:golang/github.com/containerd/containerd/v2@1": {"v2", "containerd", "github-com-containerd-containerd-v2",
+                                                                                  "github-com-containerd-containerd"},
+                           "pkg:maven/org.x/y_z@1": {"y-z", "org-x-y-z"}, "pkg:npm/%40a/b@1": {"b", "@a-b"}}.items():
+            self.assertEqual(kq.component_names(kv.component(purl)), want)
+        claim = {"object": r"cpe:2.3:a:v:p\:q_r", "value": {"product": {"name": "Apache  Airflow", "packageName": "org.x:y"}}}
+        self.assertEqual(kq.statement_names(claim), {"p-q-r", "apache-airflow", "org-x-y"})
+
+
+if __name__ == "__main__":
+    unittest.main()

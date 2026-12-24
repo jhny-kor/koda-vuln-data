@@ -94,7 +94,7 @@ class SpecQueries(unittest.TestCase):
         row = next(row for row in self.run_spec("hit AS", id="CVE-2024-0001") if row["asserter"] == "go-security")
         self.assertEqual({"via": "self", "n": 7, "subject": CVE, "predicate": "fixed_in", "object": GHSA, "value": '{"version": "9"}',
                           "asserter": "go-security", "derivation": "verbatim", "record_id": "go:GO-2024-0001", "locator": '["claim"]',
-                          "state": "withdrawn", "sha256": "go".ljust(64, "0"), "logical_path": "go/file"}, row)
+                          "record_locator": '["record"]', "state": "withdrawn", "sha256": "go".ljust(64, "0"), "logical_path": "go/file"}, row)
 
     def test_broken_rows_are_refused(self):
         for statement in ("INSERT INTO claim VALUES (99, 99, 'hasTag', NULL, NULL, 'x', 'verbatim', 1, '[]')",

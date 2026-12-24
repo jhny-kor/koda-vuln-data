@@ -262,6 +262,9 @@ class Output:
                 self.entities.add(claim["object"])
             self.count[f"주장 {claim['asserter'].partition(':')[0]} {claim['predicate']}"] += 1
             self.count[f"규칙 {claim['derivation']}"] += claim["derivation"] != "verbatim"
+            if claim["predicate"] == "product_status":
+                self.count["식별자에 이어지지 않은 제품 진술"] += claim["object"] is None
+                self.count.update(f"구간 {x['parseStatus']}" for x in claim["value"]["intervals"])
         if record.subject:                              # Alpine 레코드는 패키지 하나라서 주어가 없다
             self.entities.add(record.subject)
         self.row("record", record.id, source, file, dumps(locator), digest(record.content), record.state, record.published,
@@ -1049,7 +1052,7 @@ def kisa(record, raw, post, view):
     record.lenient = True
     board, _, number = record.id.removeprefix("kisa:").partition("/")
     ident, url, page = f"KISA-{board}-{number}", view.format(board=board, nttId=number), raw.decode()
-    record.subject, record.label, record.published, record.content = f"adv:{ident}", post["title"], post["date"], post["contentHash"]
+    record.subject, record.published, record.content = f"adv:{ident}", post["date"], post["contentHash"]     # 제목은 hasNotice에
     extract = post["originals"][-1].get("form") == "extract"
     html = page if extract else collect.BODY.search(page)[1]
     images = [{"status": "embedded"} for source in collect.ViewPage(html).images if source.startswith("data:")]
@@ -1095,7 +1098,7 @@ class Inputs:
         self.store, self.snapshot, self.sources, self.work = collect.Store(root), snapshot, sources, Path(work)
 
     def files(self, source):
-        return self.snapshot["sources"][source]["files"]
+        return self.snapshot["inputs"][source]["files"]
 
     def read(self, sha):
         raw = self.store.object(sha).read_bytes()
@@ -1103,7 +1106,7 @@ class Inputs:
         return raw
 
     def commit(self, source):
-        return self.snapshot["sources"][source]["git"]["commit"]
+        return self.snapshot["inputs"][source]["git"]["commit"]
 
 
 def source_file(out, sha, source, path, size):
@@ -1195,6 +1198,7 @@ def read_alpine(out, inputs):
         data = loads(inputs.read(file["sha256"]))
         for n, item in enumerate(data["packages"]):
             out.count["입력 alpine"] += 1
+            out.count["항목 alpine"] += sum(map(len, item["pkg"]["secfixes"].values()))
             out.add("alpine", f"{data['distroversion']}/{data['reponame']}/{item['pkg']['name']}", file["sha256"], [f"/packages/{n}"], item,
                     alpine, data["distroversion"].removeprefix("v"))
 
@@ -1203,13 +1207,16 @@ def read_small(out, inputs):
     """KEV, EPSS, CWE, CAPEC."""
     file = inputs.files("kev")[0]
     source_file(out, file["sha256"], "kev", file["name"], file["size"])
-    for n, item in enumerate(loads(inputs.read(file["sha256"]))["vulnerabilities"]):
+    data = loads(inputs.read(file["sha256"]))
+    out.row("upstream", "kev", data["catalogVersion"])
+    for n, item in enumerate(data["vulnerabilities"]):
         out.count["입력 kev"] += 1
         out.add("kev", item["cveID"], file["sha256"], [f"/vulnerabilities/{n}"], item, kev)
     file = inputs.files("epss")[0]
     source_file(out, file["sha256"], "epss", file["name"], file["size"])
     lines = gzip.decompress(inputs.read(file["sha256"])).decode().splitlines()
     header = dict(part.split(":", 1) for part in lines[0].removeprefix("#").split(","))
+    out.row("upstream", "epss", header["model_version"])
     for n, line in enumerate(lines[2:], 3):
         out.count["입력 epss"] += 1
         out.add("epss", line.partition(",")[0], file["sha256"], [f"line:{n}"], line, epss, header)
@@ -1225,6 +1232,7 @@ def read_small(out, inputs):
                 inside, = collect.split_paths(archive.namelist(), inputs.sources["cwe"])
                 raw = archive.read(inside)
         root = collect.parse_xml(raw, root_name)
+        out.row("upstream", source, root.get("Version"))
         for path, kind in groups.items():
             for element in root.findall("/".join(f"{{*}}{x}" for x in path.split("/"))):
                 out.count[f"입력 {source}"] += 1
@@ -1254,7 +1262,7 @@ READERS = {f.__name__: f for f in (read_cvelist, read_nvd, read_ghsa, read_rusts
 
 def jobs(snapshot, parts=24):
     """(함수 이름, 인자). 오래 걸리는 것을 앞에 둔다."""
-    files = snapshot["sources"]
+    files = snapshot["inputs"]
     years = sorted(range(len(files["nvd"]["files"])), key=lambda n: -files["nvd"]["files"][n]["size"])
     return ([("read_nvd", (n,)) for n in years] + [("read_ghsa", ()), ("read_small", ()), ("read_kisa", ()), ("read_alpine", ())]
             + [("read_debian", (n,)) for n in range(len(files["debian"]["files"]))]
@@ -1265,5 +1273,8 @@ def run(job, root, snapshot, sources, work):
     """작업 하나를 돌리고 출력 파일의 위치와 건수를 준다."""
     name, args = job
     out = Output(Path(work) / f"{name}-{'-'.join(map(str, args))}.l1", claim_check())
-    READERS[name](out, Inputs(root, snapshot, sources, work), *args)
-    return out.close()
+    try:
+        READERS[name](out, Inputs(root, snapshot, sources, work), *args)
+    finally:
+        result = out.close()
+    return result

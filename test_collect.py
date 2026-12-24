@@ -373,12 +373,18 @@ class StateTest(Base):
         stray = self.root / "raw/objects/ab" / ("ab" + "0" * 62)
         stray.parent.mkdir(exist_ok=True)
         stray.write_text("모르는 파일")
-        (self.root / "build").mkdir()                       # 빌드가 있으면 아무것도 지우지 않는다
+        manifest = self.root / "build/b/build-manifest.json"
+        manifest.parent.mkdir(parents=True)                 # 빌드가 읽은 객체는 그 빌드 폴더가 있는 동안 지우지 않는다
+        manifest.write_text(json.dumps({"inputs": {"kev": {"files": [{"sha256": digests[2]}]}, "ghsa": {"git": {}}}}))
         self.now += timedelta(days=1)
         self.serve([1000, 1001, 1002, 2025], "2026-12-25")
         self.run_source(self.item, accepted={"kev": {"id_removed": {"CVE-2021-2024"}}})
         self.assertIn(digests[2], self.objects())
-        (self.root / "build").rmdir()
+        self.assertEqual(self.store.read("kev")["retired"], [digests[2]])
+        manifest.write_text("{")
+        with self.store.lock(), self.assertRaisesRegex(collect.Fail, "매니페스트를 읽지 못함"):
+            self.store.clean()
+        shutil.rmtree(manifest.parent)
         (self.root / "shipped.json").write_text("{}")
         with self.store.lock():
             self.store.clean()

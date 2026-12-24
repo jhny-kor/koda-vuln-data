@@ -12,6 +12,7 @@
     {
       "id": "cvelist",
       "publisher": "CVE Program",
+      "authority": "CVE 상태와 철회 사유, CNA·ADP가 적은 제품·범위·설명·CWE·CVSS·CAPEC·SSVC·링크",
       "stage": 1,
       "required": true,
       "discover": "https://api.github.com/repos/CVEProject/cvelistV5/releases?per_page=10",
@@ -45,6 +46,7 @@
     {
       "id": "nvd",
       "publisher": "NIST",
+      "authority": "NVD가 직접 매긴 상태, 구성(CPE), 점수, 약점과 표시가 붙은 링크",
       "stage": 1,
       "required": true,
       "url": "https://nvd.nist.gov/feeds/json/cve/2.0/nvdcve-2.0-{year}.json.gz",
@@ -73,6 +75,7 @@
     {
       "id": "kev",
       "publisher": "CISA",
+      "authority": "실제 악용이 확인된 취약점의 등재 항목",
       "stage": 1,
       "required": true,
       "url": "https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json",
@@ -96,6 +99,7 @@
     {
       "id": "epss",
       "publisher": "FIRST",
+      "authority": "악용 예측 점수, 백분위, 모델 버전, 점수 시각",
       "stage": 1,
       "required": true,
       "url": "https://epss.empiricalsecurity.com/epss_scores-current.csv.gz",
@@ -120,6 +124,7 @@
     {
       "id": "kisa",
       "publisher": "KISA",
+      "authority": "공지 제목·게시일·링크와 본문 표의 CVE·제품·영향 버전·해결 버전·CVSS",
       "stage": 1,
       "required": true,
       "boards": [
@@ -164,6 +169,7 @@
     {
       "id": "cwe",
       "publisher": "MITRE",
+      "authority": "약점 분류",
       "stage": 1,
       "required": false,
       "url": "https://cwe.mitre.org/data/xml/cwec_latest.xml.zip",
@@ -189,6 +195,7 @@
     {
       "id": "ghsa",
       "publisher": "GitHub",
+      "authority": "GitHub가 검토한 권고의 상태, 패키지 범위, 별칭",
       "stage": 2,
       "required": false,
       "git": "https://github.com/github/advisory-database.git",
@@ -216,6 +223,7 @@
     {
       "id": "go",
       "publisher": "Go 보안팀",
+      "authority": "Go 표준 라이브러리·도구와 Go 모듈의 범위, 별칭, 철회",
       "stage": 2,
       "required": false,
       "url": "https://vuln.go.dev/vulndb.zip",
@@ -244,6 +252,7 @@
     {
       "id": "rustsec",
       "publisher": "Rust Secure Code WG",
+      "authority": "크레이트와 Rust 도구의 범위, 별칭, 철회, 정보성 권고",
       "stage": 2,
       "required": false,
       "git": "https://github.com/RustSec/advisory-db.git",
@@ -271,6 +280,7 @@
     {
       "id": "capec",
       "publisher": "MITRE",
+      "authority": "공격 패턴 분류",
       "stage": 3,
       "required": false,
       "url": "https://capec.mitre.org/data/xml/capec_latest.xml",
@@ -294,6 +304,7 @@
     {
       "id": "debian",
       "publisher": "Debian 보안팀",
+      "authority": "지원 중인 배포판의 원본 패키지별 수정 버전과 보안 권고(DSA)",
       "stage": 2,
       "required": false,
       "url": "https://www.debian.org/security/oval/oval-definitions-{release}.xml.bz2",
@@ -321,6 +332,7 @@
     {
       "id": "alpine",
       "publisher": "Alpine Linux",
+      "authority": "지원 중인 배포판의 원본 패키지별 수정 버전",
       "stage": 2,
       "required": false,
       "url": "https://secdb.alpinelinux.org/",

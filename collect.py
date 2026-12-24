@@ -197,18 +197,31 @@ class Store:
         return found
 
     def clean(self):
-        """상태에서 밀려난 실행의 객체만 지운다. 모르는 객체는 지우지 않는다."""
-        # ponytail: 빌더(3단계)가 없어 빌드 보호 규칙도 없다. 빌드가 생기면 지우지 않고 멈춘다
-        if (self.root / "build").exists() or (self.root / "shipped.json").exists():
+        """상태에서 밀려난 실행의 객체만 지운다. 모르는 객체와 남아 있는 빌드가 읽은 객체는 지우지 않는다."""
+        # ponytail: 반입 기록(4단계)을 아직 해석하지 않는다. shipped.json이 생기면 지우지 않고 멈춘다
+        if (self.root / "shipped.json").exists():
             return
-        runs = self.runs()
-        keep = self.referenced(runs)
+        runs, built = self.runs(), self.built()
+        keep = self.referenced(runs) | built
         for name, data in runs.items():
             retired = data.pop("retired", [])
             for sha in set(retired) - keep:
                 self.object(sha).unlink(missing_ok=True)
-            if retired:
+            if waiting := sorted(set(retired) & built):     # 빌드 폴더를 지운 뒤의 정리가 이어받는다
+                data["retired"] = waiting
+            if retired != waiting:
                 self.write(name, data)
+
+    def built(self) -> set[str]:
+        """build/에 있는 빌드들이 읽은 객체. 매니페스트를 하나라도 읽지 못하면 실패한다."""
+        found = set()
+        for folder in (self.root / "build").glob("[!.]*/"):
+            try:
+                inputs = json.loads((folder / "build-manifest.json").read_text(encoding="utf-8"))["inputs"]
+                found.update(file["sha256"] for entry in inputs.values() for file in entry.get("files", ()))
+            except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
+                raise Fail(f"{folder.name}의 매니페스트를 읽지 못함: {error!r}") from None
+        return found
 
     def log(self, **entry):
         """기록에 실패해도(디스크가 찼을 때) 나머지 출처는 계속한다."""
