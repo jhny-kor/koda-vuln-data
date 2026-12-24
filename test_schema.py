@@ -20,6 +20,7 @@ def query(marker):
 class SpecQueries(unittest.TestCase):
     def setUp(self):
         db = self.db = sqlite3.connect(":memory:")
+        self.addCleanup(db.close)
         db.row_factory = sqlite3.Row
         db.executescript("PRAGMA foreign_keys = ON;" + (HERE / "schema/knowledge.sql").read_text(encoding="utf-8"))
         for source in ("nvd", "ghsa", "kisa", "go"):

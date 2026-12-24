@@ -398,6 +398,24 @@ class StateTest(Base):
         self.assertNotIn(digests[2], self.objects())
         self.assertEqual(self.store.referenced(self.store.runs()) | {stray.name}, self.objects())
 
+    def test_verify_covers_what_only_a_build_uses(self):
+        old = self.serve([1000, 1001, 1002])
+        self.run_source(self.item)
+        manifest = self.root / "build/b/build-manifest.json"
+        manifest.parent.mkdir(parents=True)
+        manifest.write_text(json.dumps({"inputs": {"kev": {"files": [{"sha256": "0" * 64}]}}}))
+        def verify():
+            with self.store.lock(), contextlib.redirect_stdout(io.StringIO()) as out:
+                return collect.verify(self.store), json.loads(out.getvalue())
+        code, report = verify()
+        self.assertEqual((code, report["missing"], report["problems"]), (1, ["0" * 64], []))
+        manifest.write_text(json.dumps({"inputs": {"kev": {"files": [{"sha256": old}]}}}))
+        self.assertEqual(verify()[0], 0)
+        manifest.write_text("{")
+        code, report = verify()
+        self.assertEqual((code, len(report["problems"])), (1, 1))
+        self.assertIn("매니페스트를 읽지 못함", report["problems"][0])
+
     def test_damaged_original_is_found_and_replaced(self):
         digest = self.serve([1000, 1001, 1002])
         self.run_source(self.item)

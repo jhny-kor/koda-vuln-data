@@ -41,6 +41,15 @@
       "pattern": "^(vuln:(CVE-[0-9]{4}-[0-9]{4,19}|GHSA(-[23456789cfghjmpqrvwx]{4}){3}|GO-[0-9]{4}-[0-9]{4,}|RUSTSEC-[0-9]{4}-[0-9]{4}|KISA-B[0-9]{7}-[0-9]{1,12})|adv:(KISA-B[0-9]{7}-[0-9]{1,12}|GHSA(-[23456789cfghjmpqrvwx]{4}){3}|GO-[0-9]{4}-[0-9]{4,}|RUSTSEC-[0-9]{4}-[0-9]{4}|DSA-[0-9]+-[0-9]+|CSAF-.+)|purl:pkg:.+|cpe:2\\.3:[aho]:.+|product:[a-z0-9-]+|cwe:CWE-[0-9]+|capec:CAPEC-[0-9]+)$"
     },
     "scheme": {"type": "string", "pattern": "^(semver|npm|pypi|maven|golang|nuget|rubygems|composer|cargo|deb|rpm|apk|git|unknown|product:[a-z0-9-]+)$"},
+    "context": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["header", "text"],
+        "properties": {"header": {"type": "string"}, "text": {"type": "string"}}
+      }
+    },
     "productOrNull": {"anyOf": [{"type": "null"}, {"$ref": "#/$defs/product"}]},
     "product": {
       "type": "object",
@@ -199,15 +208,7 @@
               ]
             },
             "platforms": {"type": "array", "items": {"type": "string"}},
-            "context": {
-              "type": "array",
-              "items": {
-                "type": "object",
-                "additionalProperties": false,
-                "required": ["header", "text"],
-                "properties": {"header": {"type": "string"}, "text": {"type": "string"}}
-              }
-            },
+            "context": {"$ref": "#/$defs/context"},
             "extra": {
               "type": "object",
               "additionalProperties": false,
@@ -244,7 +245,8 @@
             "unit": {"type": "string"},
             "product": {"$ref": "#/$defs/productOrNull"},
             "version": {"type": ["string", "null"]},
-            "raw": {"type": "string", "minLength": 1}
+            "raw": {"type": "string", "minLength": 1},
+            "context": {"$ref": "#/$defs/context"}
           }
         }
       }

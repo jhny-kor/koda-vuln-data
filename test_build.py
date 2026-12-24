@@ -4,6 +4,7 @@ import contextlib
 import gzip
 import io
 import json
+import os
 import shutil
 import sqlite3
 import subprocess
@@ -11,6 +12,7 @@ import tempfile
 import unittest
 import zipfile
 from collections import Counter
+from concurrent.futures.process import BrokenProcessPool
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -43,7 +45,8 @@ CVES = {x["cveMetadata"]["cveId"]: x for x in (
         {"version": "2.0-beta9", "status": "affected", "lessThan": "log4j-core*", "versionType": "custom"}]},
         title="Apache Log4j2 JNDI", metrics=[{"cvssV3_1": cvss("AV:N/AC:L/PR:N/UI:N/S:C/C:H/I:H/A:H", 10.0)}],
         problemTypes=[{"descriptions": [{"cweId": "CWE-502"}, {"cweId": "CWE-9999"}]}],
-        references=[{"url": "https://logging.apache.org/log4j", "tags": ["vendor-advisory"]}]),
+        references=[{"url": "https://logging.apache.org/log4j", "tags": ["vendor-advisory"]},
+                    {"url": "https://example.com/both", "tags": ["exploit", "patch"]}]),
     cve("CVE-2026-13149", {"vendor": "juliangruber", "product": "brace-expansion", "versions": [
         {"version": "0", "status": "affected", "lessThanOrEqual": "5.0.6", "versionType": "semver"}]}, title="brace \x1b[31m\u202e"),
     cve("CVE-2026-1002", state="REJECTED", replacedBy=["CVE-2021-44228"], rejectedReasons=[{"lang": "en", "value": "duplicate"}]),
@@ -81,7 +84,7 @@ GHSAS = [
         aliases=["CVE-2021-44228"]),
     osv("GHSA-2222-2222-2222", ("npm", "brace-expansion", "3.0.0", "5.0.7"), ("npm", "brace-expansion", "0", "2.1.3"), aliases=["CVE-2026-13149"]),
     osv("GHSA-3333-3333-3333", ("npm", "rejected", "0", "1.0.0"), aliases=["CVE-2026-1002"]),
-    osv("GHSA-4444-4444-4444", ("npm", "gone", "0", "1.0.0"), withdrawn="2026-02-02T00:00:00Z"),
+    osv("GHSA-4444-4444-4444", ("npm", "gone", "0", "1.0.0"), aliases=["CVE-2017-16087"], withdrawn="2026-02-02T00:00:00Z"),
     osv("GHSA-5555-5555-5555", ("npm", "many", "0", "2.0.0"), aliases=["CVE-2026-2001", "CVE-2026-2002"]),
     osv("GHSA-6666-6666-6666", ("Go", "example.com/x/v2", "0", "2.3.0"), aliases=["GO-2026-0001"]),
     osv("GHSA-7777-7777-7777", ("Go", "example.com/shared", "0", "1.0.0"), aliases=["CVE-2026-2002"])]
@@ -90,6 +93,8 @@ GOS = [osv("GO-2026-0001", ("Go", "example.com/x/v2", "0", "2.2.0"), aliases=["G
        osv("GO-2026-0003", ("Go", "example.com/shared", "0", "1.1.0"), aliases=["CVE-2026-2001", "CVE-2026-2002"], database_specific={"review_status": "REVIEWED"}),
        osv("GO-2026-0004", ("Go", "example.com/shared", "0", "1.2.0"), aliases=["CVE-2026-2001", "CVE-2026-2002"], withdrawn="2026-02-02T00:00:00Z",
            database_specific={"review_status": "REVIEWED"})]
+MANY = '```toml\n[advisory]\nid = "RUSTSEC-2024-0339"\npackage = "tor"\ndate = "2024-05-01"\naliases = ["CVE-2026-2001", "CVE-2026-2002", ' \
+       '"TROVE-2024-003"]\n[versions]\npatched = []\n```\n\n# tor\n'
 RUSTSEC = '```toml\n[advisory]\nid = "RUSTSEC-2016-0005"\npackage = "rust-crypto"\ndate = "2016-09-06"\ninformational = "unmaintained"\n' \
           '[versions]\npatched = []\n```\n\n# rust-crypto is unmaintained\n'
 
@@ -125,7 +130,10 @@ NOTICES = {
     "B0000133/1": ("Apache 제품 보안 업데이트", notice(HEAD, ["CVE-2021-44228", "Apache Log4j", "2.14.1 이하", "2.15.0 이상"],
                                                  ["CVE-2026-2002", "V P", "1.0 이하", "16.1.3 이후"]), []),
     "B0000133/2": ("한컴오피스 보안 업데이트 권고", notice(HEAD[1:], ["한컴오피스 2022", "12.0.0.1 이하", "12.0.0.2"]), ["a.pdf"]),
-    "B0000302/3": ("본문에만 있는 번호", notice(["x"], body="<p>cve-2026-13149</p>"), [])}
+    "B0000302/3": ("본문에만 있는 번호", notice(["x"], body="<p>cve-2026-13149</p>"), []),
+    # 언급한 CVE의 것인지 알 수 없는 해결 버전. 제품 칸이 없고 옆 칸만 다르다
+    "B0000302/4": ("어느 번호의 것인지 모르는 버전", notice(["구분", "해결 버전"], ["서버", "3.1"], ["단말", "3.1"], body="<p>CVE-2026-13149</p>"), []),
+    "B0000302/5": ("이름만 있는 표", notice(["제품"], ["이름만 있는 제품"]), [])}
 
 
 # ── 저장소 ────────────────────────────────────────────
@@ -176,6 +184,10 @@ class Mini:
                "warnings": [], "configCommit": "0" * 40, **more}
         self.store.write(name, {"runs": [run], "max": {}})
 
+    def repository_reset(self, name, files):
+        shutil.rmtree(self.store.raw / "git" / name)
+        self.repository(name, files)
+
     def repository(self, name, files):
         folder = self.store.raw / "git" / name
         folder.mkdir(parents=True)
@@ -202,7 +214,7 @@ class Mini:
                    '</Attack_Patterns></Attack_Pattern_Catalog>')
         self.state("capec", 1, [("capec.xml", pattern.encode())])
         self.repository("ghsa", {f"advisories/github-reviewed/2026/01/{x['id']}/{x['id']}.json": json.dumps(x) for x in GHSAS})
-        self.repository("rustsec", {"crates/rust-crypto/RUSTSEC-2016-0005.md": RUSTSEC})
+        self.repository("rustsec", {"crates/rust-crypto/RUSTSEC-2016-0005.md": RUSTSEC, "crates/tor/RUSTSEC-2024-0339.md": MANY})
         self.state("go", len(GOS), [("vulndb.zip", zipped({f"ID/{x['id']}.json": json.dumps(x) for x in GOS}))])
         self.state("debian", len(OVAL), [("oval-definitions-bookworm.xml.bz2", oval(*OVAL))])
         packages = [{"pkg": {"name": "avahi", "secfixes": {"0": ["CVE-2026-2002"], "1.0-r1": ["CVE-2026-2001"]}}}]
@@ -217,10 +229,15 @@ class Mini:
     def nvd(self, records=NVDS):
         self.state("nvd", len(records), [("nvd-2026.json.gz", gzip.compress(json.dumps({"vulnerabilities": records}).encode(), mtime=0))])
 
-    def kisa(self, notices=None):
+    def kisa(self, notices=None, **changes):
+        """changes: 글마다 바꿀 칸. 글 이름의 /는 _로 적는다."""
         posts = {key: {"title": title, "date": "2026-01-02", "state": "present", "contentHash": "0" * 64, "originals": [self.put(body.encode())],
                        "attachments": [{"name": name} for name in files], "images": []} for key, (title, body, files) in (notices or NOTICES).items()}
-        self.state("kisa", len(posts), [("kisa-index.json", {"formatVersion": 1, "posts": posts})])
+        for key, change in changes.items():
+            posts[key.replace("_", "/")] |= change
+        states = Counter(post["state"] for post in posts.values())          # 수집기는 records에 목록에 있는 글만 센다
+        self.state("kisa", states["present"], [("kisa-index.json", {"formatVersion": 1, "posts": posts})],
+                   {x: states[x] for x in ("missing", "unlisted", "deleted")})
 
     def snapshot(self, now=NOW):
         return kb.take_snapshot(self.root, now)
@@ -262,6 +279,9 @@ class BuildTest(Base):
         self.assertEqual(entity["GHSA-3333-3333-3333"], "vuln:GHSA-3333-3333-3333")         # 거부된 CVE와는 묶지 않는다
         self.assertEqual(entity["GHSA-5555-5555-5555"], "adv:GHSA-5555-5555-5555")
         self.assertEqual(entity["KISA-B0000133-2"], "adv:KISA-B0000133-2")
+        self.assertEqual(entity["TROVE-2024-003"], "adv:RUSTSEC-2024-0339")                 # 받지 않는 출처의 ID도 권고로 찾는다
+        self.assertEqual(entity["CVE-2017-16087"], "vuln:CVE-2017-16087")                   # 철회된 레코드만 적은 별칭도
+        self.assertEqual(self.report["찾을 수 없는 별칭", None]["observed"], 0)
         self.assertNotIn("KISA-B0000133-2", [value for value, target in entity.items() if target.startswith("vuln:")])
         self.assertEqual({(subject, detail["reason"]) for subject, detail in self.issues("alias_rejected")},
                          {("vuln:CVE-2026-1002", "rejected_cve"), ("vuln:GHSA-3333-3333-3333", "rejected_cve")})
@@ -277,15 +297,15 @@ class BuildTest(Base):
         scores = self.issues("conflict_severity")
         self.assertEqual(sorted(json.dumps(d["values"]) for _, d in scores), [f'{{"cna:{ORG}": ["10.0"], "nist-nvd": ["9.7"]}}', '{"nist-nvd": ["9.7"]}'])
         self.assertEqual([d["recomputed"] for _, d in scores if "recomputed" in d], ["9.8"])
-        self.assertEqual([s for s, _ in self.issues("dangling_id")], ["cwe:CWE-9999"])
+        self.assertEqual([s for s, _ in self.issues("dangling_id")], ["cwe:CWE-9999", "vuln:CVE-2017-16087"])
         self.assertEqual([d["name"] for _, d in self.issues("attachment_unavailable")], ["a.pdf"])
 
     def test_kisa_names_are_linked_only_when_one_fits(self):
         rows = self.rows("SELECT subject, object, derivation, json_extract(value, '$.product.name') FROM claim_row WHERE asserter = 'kisa' "
                          "AND predicate = 'fixed_in' ORDER BY n")
         self.assertEqual([(s, o) for s, o, _, _ in rows], [
-            ("adv:KISA-B0000133-2", None), ("vuln:CVE-2021-44228", "cpe:2.3:a:apache:log4j"), ("vuln:CVE-2026-2002", None)])  # a:v:p와 o:v:p 둘 다 맞음
-        self.assertTrue(rows[1][2].endswith("+KISA-PRODUCT"))
+            ("adv:KISA-B0000133-2", None), ("adv:KISA-B0000302-4", None), ("adv:KISA-B0000302-4", None), ("vuln:CVE-2021-44228", "cpe:2.3:a:apache:log4j"), ("vuln:CVE-2026-2002", None)])  # a:v:p와 o:v:p 둘 다 맞음
+        self.assertTrue(rows[3][2].endswith("+KISA-PRODUCT"))
         self.assertEqual(self.report["KISA 이름을 CPE에 이은 결과", "kisa"]["observed"], {"CVE 칸이 없음": 2, "맞는 제품이 여럿": 2, "이음": 2})
         self.assertIn(("apache log4j", "cpe:2.3:a:apache:log4j"), self.rows("SELECT key, id FROM name_index JOIN entity ON n = entity"))
 
@@ -322,7 +342,7 @@ class BuildTest(Base):
         for ident, change in {
                 None: "SELECT 1", "외래 키": "UPDATE claim SET object = 999999 WHERE n = 1",
                 "KISA 번호는 권고": f"INSERT INTO identifier VALUES('KISA-B0000133-9', {other})",
-                "공지 묶음에는 ID가 없음": "INSERT INTO identifier SELECT 'x', n FROM entity WHERE granularity = 'advisory_set'",
+                "공지 묶음에는 ID가 없음": "INSERT INTO identifier SELECT id, n FROM entity WHERE granularity = 'advisory_set'",
                 "제품이 아닌 엔터티는 ID로 찾음": "DELETE FROM identifier WHERE value = 'CWE-502'",
                 "모든 CVE 레코드": "DELETE FROM identifier WHERE value = 'CVE-2026-1002'",
                 "한 엔터티에 CVE 하나": f"INSERT INTO identifier VALUES('CVE-2026-9999', {other})",
@@ -405,6 +425,73 @@ class RefusalTest(unittest.TestCase):
         path.write_text(json.dumps(manifest))
         self.assertRaisesRegex(collect.Fail, "이미 있는 빌드", self.mini.build)
 
+    def test_rebuild_needs_the_files_of_the_build(self):
+        folder = self.mini.build()
+        with open(folder / "knowledge.db", "r+b") as file:
+            file.seek(-10, 2)
+            file.write(b"0123456789")
+        self.assertRaisesRegex(collect.Fail, "knowledge.db이 매니페스트와 다름", kb.rebuild, self.mini.root, folder)
+
+    def test_kisa_notices_not_on_the_list_are_kept_and_marked(self):
+        failed = {"since": "2026-12-20T00:00:00+00:00", "reason": "시스템 에러"}
+        states = [{"B0000133_1": {"state": "missing"}, "B0000133_2": {"state": "unlisted", "bodyError": failed},
+                   "B0000302_3": {"state": "deleted", "deletedAt": "2026-12-23T00:00:00+00:00"}},
+                  {"B0000133_1": {"state": "missing", "originals": []}, "B0000302_3": {"bodyError": failed, "originals": []}}]
+        want = [([("adv:KISA-B0000133-1", "kisa-missing"), ("adv:KISA-B0000133-2", "kisa-body-failed"), ("adv:KISA-B0000133-2", "kisa-unlisted")],
+                 ["kisa:B0000302/3"], []),
+                ([("adv:KISA-B0000133-1", "kisa-body-failed"), ("adv:KISA-B0000133-1", "kisa-missing"), ("adv:KISA-B0000302-3", "kisa-body-failed")],
+                 [], ["kisa:B0000133/1", "kisa:B0000302/3"])]
+        for n, changes in enumerate(states):
+            self.mini.kisa(**changes)
+            folder = self.mini.build(NOW + timedelta(minutes=n))
+            report = {x["id"]: x for x in json.loads((folder / "validation-report.json").read_text())["checks"]}
+            with contextlib.closing(sqlite3.connect(folder / "knowledge.db")) as db:
+                marks = db.execute("SELECT e.id, detail ->> 'rule', detail FROM issue i JOIN entity e ON e.n = subject WHERE i.kind = 'lint' ORDER BY 1, 2")
+                marks = [(subject, rule, json.loads(detail)["claims"]) for subject, rule, detail in marks]
+                listed = [ident for ident, in db.execute("SELECT r.id FROM record r JOIN source_file f ON f.n = r.file WHERE logical_path = 'kisa-index.json' "
+                                                         "AND r.source_id = 'kisa' ORDER BY 1")]
+                places = db.execute("SELECT locator, record_locator FROM claim_row WHERE predicate = 'hasNotice' ORDER BY record_id").fetchall()
+                self.assertEqual((len(places), places[0]), (len(NOTICES), (('["/title"]', '["/posts/B0000133~11"]') if n else ('["h2"]', '["content_html"]'))))
+            self.assertEqual(([x[:2] for x in marks], report["원문이 삭제된 KISA 공지"]["items"], listed), want[n])
+            self.assertTrue(all(claims for _, _, claims in marks))          # 표시는 그 공지의 주장에 붙는다
+        self.mini.kisa(B0000302_3={"originals": []})
+        with self.assertRaisesRegex(collect.Fail, "보관한 원본이 없음"):
+            self.mini.build(NOW + timedelta(minutes=9))
+
+    def test_deny_list_is_checked(self):
+        (self.mini.root / "curation").mkdir()
+        path = self.mini.root / "curation/alias-deny.json"
+        good = {"ids": ["GHSA-2222-2222-2222", "CVE-2026-13149"], "reason": "x", "url": "https://example.com", "by": "x", "date": "2026-12-24"}
+        for item, text in ((good | {"url": ""}, "alias-deny.json 항목이 틀림"), (good | {"ids": ["CVE-2026-13149"]}, "alias-deny.json 항목이 틀림"),
+                           (good | {"ids": ["GHSA-2222-2222-2222", "CVE-2026-13148"]}, "쓰이지 않거나")):       # 번호를 잘못 적음
+            path.write_text(json.dumps([item]))
+            self.mini.commit()
+            self.assertRefused(text)
+        path.write_text(json.dumps([good]))
+        self.mini.commit()
+        with contextlib.closing(sqlite3.connect(self.mini.build() / "knowledge.db")) as db:
+            self.assertEqual(db.execute("SELECT id FROM identifier JOIN entity ON n = entity WHERE value = 'GHSA-2222-2222-2222'").fetchone(),
+                             ("vuln:GHSA-2222-2222-2222",))
+        shutil.rmtree(self.mini.root / "curation")          # 폴더를 통째로 지운 것도 커밋하지 않은 변경이다
+        self.assertRaisesRegex(collect.Fail, "커밋하지 않은", self.mini.snapshot)
+
+    def test_denied_pair_joined_another_way(self):
+        self.mini.repository_reset("ghsa", {f"advisories/github-reviewed/2026/01/{x['id']}/{x['id']}.json": json.dumps(x) for x in [
+            *GHSAS, osv("GHSA-8888-8888-8888", ("npm", "z", "0", "1.0.0"), aliases=["GHSA-2222-2222-2222", "CVE-2026-13149"])]})
+        (self.mini.root / "curation").mkdir()
+        (self.mini.root / "curation/alias-deny.json").write_text(json.dumps([
+            {"ids": ["GHSA-2222-2222-2222", "CVE-2026-13149"], "reason": "x", "url": "https://example.com", "by": "x", "date": "2026-12-24"}]))
+        self.mini.commit()
+        self.assertRefused("다른 길로 이어진")
+
+    def test_files_git_ignores_do_not_change_the_code(self):
+        (self.mini.root / ".gitignore").write_text(".DS_Store\nraw/\nstate/\nbuild/\n.collector.lock\n")
+        self.mini.commit()
+        before = self.mini.snapshot()["builder"]["files"]
+        (self.mini.root / "schema/.DS_Store").write_text("x")
+        self.assertEqual(self.mini.snapshot()["builder"]["files"], before)
+        self.assertIn("schema/knowledge.sql", before)
+
     def test_missing_source(self):
         (self.mini.root / "state/ghsa.json").unlink()
         self.assertRefused("한 번도 받지 못한 출처: ghsa")
@@ -441,6 +528,12 @@ class RefusalTest(unittest.TestCase):
         self.assertRefused("수집한 건수와 읽은 건수 kev")
         report, = (self.mini.root / "build").glob("failed-*.json")
         self.assertEqual([x["id"] for x in json.loads(report.read_text())["checks"] if x["status"] == "fail"], ["수집한 건수와 읽은 건수"])
+        (self.mini.root / "curation").mkdir()               # 건수가 맞지 않는 것은 허용 기록으로도 넘기지 못한다
+        (self.mini.root / "curation/overrides.json").write_text(json.dumps([{
+            "source": "kev", "check": "수집한 건수와 읽은 건수", "input": kb.input_hash(self.mini.snapshot()["inputs"]["kev"]),
+            "reason": "x", "url": "https://example.com", "by": "x", "date": "2026-12-24"}]))
+        self.mini.commit()
+        self.assertRefused("수집한 건수와 읽은 건수 kev")
 
     def test_lag_needs_a_record_bound_to_the_input(self):
         self.mini.nvd(NVDS[:-1])
@@ -461,7 +554,8 @@ class RefusalTest(unittest.TestCase):
                              [("vuln:CVE-2026-2002",)])
 
     def test_quarantined_record_stops_or_is_noted(self):
-        broken = json.loads(json.dumps(CVES)) | {"CVE-2026-2001": {"cveMetadata": {"cveId": "CVE-2026-2001", "state": "PUBLISHED"}, "x": "GHSA-2222-2222-2222"}}
+        empty = {"cveMetadata": {"state": "PUBLISHED"}}
+        broken = json.loads(json.dumps(CVES)) | {"CVE-2026-2001": empty | {"x": "GHSA-2222-2222-2222"}}
         self.mini.cvelist(broken)
         self.assertRefused("격리 비율 cvelist 1")
         limit, kb.QUARANTINE_LIMIT = kb.QUARANTINE_LIMIT, 1
@@ -475,6 +569,12 @@ class RefusalTest(unittest.TestCase):
         # GitHub은 영향 없음이라고 하지만 격리된 레코드가 이 취약점을 언급하므로 영향 없음을 내지 않는다
         found, = kq.by_package(build, f"{BRACE}@2.1.7")["vulnerabilities"]
         self.assertEqual((found["result"], kq.reasons_of(found)), ("unknown", ["격리된 레코드 있음(1건)"]))
+        # GitHub이 가리키는 CVE 자신이 격리되고 서로를 언급하지 않아도 같다
+        self.mini.cvelist(json.loads(json.dumps(CVES)) | {"CVE-2026-13149": empty})
+        build = kq.Build(self.mini.build(NOW + timedelta(minutes=1)), NOW)
+        self.addCleanup(build.close)
+        found, = kq.by_package(build, f"{BRACE}@2.1.7")["vulnerabilities"]
+        self.assertEqual((found["id"], found["result"], kq.reasons_of(found)), ("CVE-2026-13149", "unknown", ["격리된 레코드 있음(1건)"]))
 
     def test_shipped_build_is_not_silently_ignored(self):
         (self.mini.root / "shipped.json").write_text("{}")
@@ -499,6 +599,9 @@ class PartsTest(unittest.TestCase):
         self.assertEqual(len(merge(*(("G0", f"G{n}") for n in range(1, 6)))[0]), 6)
         chain = [(f"G{n}", f"G{n + 1}") for n in range(17)]
         self.assertEqual((len(merge(*chain[:15])[0]), merge(*chain[:16])), (16, ({}, ["too_many_members"])))
+        self.assertEqual(merge(("G1", "PYSEC-2026-1"))[0]["PYSEC-2026-1"], "G1")           # 받지 않는 출처의 ID는 대표가 되지 않는다
+        states["cvelist:CVE-2026-4"] = "quarantined"                                      # 격리 표시가 묶음 전체에 붙어야 한다
+        self.assertEqual(merge(("G1", "CVE-2026-4")), (same("CVE-2026-4", "G1", "CVE-2026-4"), []))
         self.assertEqual(merge(("G1", "CVE-2026-1"), deny={frozenset(("CVE-2026-1", "G1"))}), ({}, ["denied"]))
 
     def test_cvss(self):
@@ -571,7 +674,8 @@ class PartsTest(unittest.TestCase):
         def failed(name="nvd", count=(1000, 1000, 0), notices=(), epss=()):
             entry = {"counts": {"records": count[0]}, "stale": False, "dataDate": "2026-12-23", "freshness": {}}
             states = {f"{x}:CVE-{n}": "active" for x in ("cvelist", "nvd") for n in range(100)} | {f"epss:CVE-{n}": "active" for n in epss}
-            merge = SimpleNamespace(results=[], states=states, quarantine=[], records={}, alias_count={}, canonical=str)
+            merge = SimpleNamespace(results=[], states=states, quarantine=[], records={}, alias_count={}, canonical=str,
+                                    useless_deny=[], lost_aliases=[])
             numbers = Counter(dict(zip((f"입력 {name}", f"정규 {name}", f"격리 {name}"), count)))
             report = kb.Report([])
             with mock.patch.object(kb, "rows_of", return_value=notices):
@@ -589,7 +693,12 @@ class PartsTest(unittest.TestCase):
         report.add("a", 1, 0, False, "nvd")
         report.add("a", 1, 0, False, "ghsa")
         report.add("b", 1, 0, False)
-        self.assertEqual([x["status"] for x in report.checks], ["overridden", "fail", "fail"])
+        report.add("a", 1, 0, False, "nvd", final=True)             # 건수가 맞지 않는 것은 허용할 수 없다
+        self.assertEqual([x["status"] for x in report.checks], ["overridden", "fail", "fail", "fail"])
+
+    def test_dead_worker_ends_the_build(self):
+        with self.assertRaises(BrokenProcessPool), kb.Workers(1, kb.multiprocessing.get_context("spawn")) as pool:
+            list(pool.map(os._exit, [1, 1]))
 
     def test_no_space(self):
         with tempfile.TemporaryDirectory() as folder, mock.patch.object(kb, "ROOT", Path(folder)), \

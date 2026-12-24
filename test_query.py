@@ -5,6 +5,8 @@ import json
 import re
 import shutil
 import sqlite3
+import subprocess
+import sys
 import tempfile
 import unittest
 from datetime import timedelta
@@ -60,7 +62,8 @@ class QueryTest(Base):
     def test_kinds_of_input(self):
         for text, want in {"cve-2021-44228": ("id", "CVE-2021-44228"), "ghsa-JFH8-c2jp-5v3q": ("id", "GHSA-jfh8-c2jp-5v3q"),
                            "kisa-b0000133-2": ("id", "KISA-B0000133-2"), "CVE-1999-0001": ("id", "CVE-1999-0001"), "cwe-502": ("id", "CWE-502"),
-                           " log4j ": ("name", "log4j"), "CVE-2021": ("name", "CVE-2021"), f"{LOG4J}@2": ("package", f"{LOG4J}@2")}.items():
+                           " log4j ": ("name", "log4j"), "CVE-2021": ("name", "CVE-2021"), f"{LOG4J}@2": ("package", f"{LOG4J}@2"),
+                           "PKG:npm/a@1": ("package", "pkg:npm/a@1")}.items():
             self.assertEqual(kq.classify(self.build, text), want, text)
         for text in ("pkg:npm", "  ", "pkg:/x"):
             self.assertRaises(kq.Refused, kq.classify, self.build, text)
@@ -81,6 +84,19 @@ class QueryTest(Base):
             kq.Build(folder)
         (folder / "build-manifest.json").unlink()
         self.assertRaises(kq.Refused, kq.Build, folder)
+
+    def test_mixed_or_incomplete_manifest_is_refused(self):
+        folder = self.copy("UPDATE claim SET derivation = 'verbatim' WHERE n = 1")
+        manifest = json.loads((folder / "build-manifest.json").read_text())
+        for changed in ({"build_id": "다른 빌드"}, {"logical_hash": "0" * 64}, {"built_at": None}, {"sources": None}):
+            (folder / "build-manifest.json").write_text(json.dumps(manifest | changed))
+            self.assertRaises(kq.Refused, kq.Build, folder)
+
+    def test_command_in_a_terminal_that_cannot_show_korean(self):
+        done = subprocess.run([sys.executable, HERE / "knowledge_query.py", self.folder, "KISA-B0000133-2"], capture_output=True, check=False,
+                              env={"PYTHONIOENCODING": "ascii"})
+        self.assertEqual((done.returncode, done.stderr), (0, b""))
+        self.assertIn(rb"12.0.0.2 (KISA)", done.stdout)
 
     def test_other_schema_and_comparator(self):
         folder = self.copy("UPDATE meta SET value = '2.0' WHERE key = 'schema_version'")
@@ -111,7 +127,7 @@ class QueryTest(Base):
         self.assertEqual((found["result"], {x["asserter"]: x["result"] for x in found["units"]}),
                          ("affected", {"github": "affected", "go-security": "unaffected"}))
         text = self.text("pkg:golang/example.com/x/v2@v2.2.5")
-        self.assertIn("영향(GitHub) [출처끼리 충돌]", text)
+        self.assertIn("영향(GitHub) [판정이 서로 충돌]", text)
         self.assertIn("판정 충돌 pkg:golang/example.com/x/v2 2.2.0: GitHub 영향, Go 영향 없음", text)
 
     def test_withdrawn_and_shared_advisories(self):
@@ -163,6 +179,8 @@ class QueryTest(Base):
                      "CWE-502 — CNA", "해석 못 함, 원문", "2.15.0 (GitHub)", "cpe:2.3:a:apache:log4j (Apache Log4j): 2.15.0 이상 (KISA) [이름을 규칙으로 이음]",
                      "2026-01-02 KISA-B0000133-1", "conflict_severity"):
             self.assertIn(part, text)
+        self.assertEqual(text.count("https://example.com/both (exploit, patch) — CNA"), 2)      # 패치이면서 공격 코드인 링크
+        self.assertIn("제품의 상태를 적은 출처 없음(영향 없음이라는 뜻이 아님)", self.run_main("CVE-2026-1002")[1])
         self.assertIn("대신 쓸 ID: CVE-2021-44228(CVE Program)", self.run_main("CVE-2026-1002")[1])
 
     def test_notice_without_a_cve(self):
@@ -170,6 +188,55 @@ class QueryTest(Base):
         for part in ("제목: 한컴오피스 보안 업데이트 권고", "번호가 적히지 않은 취약점들", "한컴오피스 2022 (이름만 있음): 12.0.0.2 (KISA)",
                      "첨부 1개 있음, 원문에서 확인", "attachment_unavailable"):
             self.assertIn(part, text)
+
+    def test_versions_of_a_notice_that_only_mentions_the_cve(self):
+        """어느 CVE의 것인지 적히지 않은 해결 버전은 판정과 섞지 않지만, 있다는 것은 말한다."""
+        text = self.run_main("CVE-2026-13149")[1]
+        self.assertIn("KISA 공지에서 언급, 어느 CVE의 것인지 적히지 않은 해결 버전 2건은 공지 번호로 조회", text)
+        self.assertIn("해결 버전 2건은 공지 번호로 조회", self.text(f"{BRACE}@2.1.7"))
+        text = self.run_main("KISA-B0000302-4")[1]              # 제품 칸이 없으면 옆 칸으로 구분한다
+        for part in ("서버", "단말"):
+            self.assertIn(f"원문에 제품 표기 없음; 구분: {part}: 3.1 (KISA)", text)
+
+    def test_no_fixed_version_is_said_only_when_there_is_none(self):
+        """GitHub 진술을 빼면 언급한 공지에만 해결 버전이 있다."""
+        for change, said in (("DELETE FROM claim WHERE predicate = 'fixed_in' AND asserter = 'github'", False),
+                             ("DELETE FROM claim WHERE predicate = 'fixed_in'", True)):
+            build = self.open(folder=self.copy(change))
+            text = "\n".join(kq.show_id(build, kq.by_id(build, "CVE-2026-13149")))
+            self.assertEqual("해결 버전을 적은 출처 없음" in text, said)
+
+    def test_names_in_a_notice_with_versions_elsewhere(self):
+        self.assertNotIn("버전 칸이 없음", self.run_main("V P")[1])       # 그 공지의 버전은 CVE 쪽에 적혀 있다
+        self.assertIn("표에 제품 이름만 있고 버전 칸이 없음", self.run_main("이름만 있는 제품")[1])
+        self.assertIn("(번호의 형식이 아님)", self.run_main("DSA-5576")[1])
+        subject = {"id": "CVE-2026-13149", "issues": [], "claims": [
+            claim for claim in kq.by_id(self.build, "CVE-2026-13149")["claims"] if claim["predicate"] in ("product_status", "hasNotice")]}
+        text = "\n".join(kq.show_name(self.build, {"input": "x", "found": True, "linked": [], "named": [], "subjects": [subject]}))
+        self.assertIn("KISA 공지에서 언급", text)
+
+    def test_withdrawn_marks_in_a_package(self):
+        build = self.open(folder=self.copy("UPDATE record SET state = 'withdrawn' WHERE id = 'rustsec:RUSTSEC-2016-0005'"))
+        text = self.text("pkg:cargo/rust-crypto@0.2.36", build)
+        self.assertIn("RUSTSEC-2016-0005 철회된 알림만 있음", text)
+        self.assertIn("rustsec:RUSTSEC-2016-0005 [철회됨]", text)
+        build = self.open(folder=self.copy("""INSERT INTO claim(n, subject, predicate, object, record, locator, asserter, derivation, value) SELECT (SELECT max(n) + 1 FROM claim), entity, 'withdrawn', NULL,
+            (SELECT n FROM record WHERE id = 'cvelist:CVE-2026-2001'), '[""]', 'cve-program', 'verbatim', '{"at":null,"reason":null}'
+            FROM identifier WHERE value = 'CVE-2026-2001'"""))
+        self.assertIn("철회됨: CVE Program cvelist:CVE-2026-2001", self.text("pkg:apk/alpine/avahi@0.8-r1?distro=alpine-3.22", build))
+
+    def test_platforms_are_part_of_the_condition(self):
+        build = self.open(folder=self.copy(f"""UPDATE claim SET value = json_set(value, '$.platforms', json('["Linux"]'), '$.closureAllowed', json('false'))
+            WHERE object = (SELECT n FROM entity WHERE id = 'purl:{BRACE}') AND predicate = 'product_status'"""))
+        self.assertIn('조건에 해당하면 영향(GitHub): {"platforms": ["Linux"]}', self.text(f"{BRACE}@2.1.0", build))
+
+    def test_unknown_predicate_is_not_ignored(self):
+        build = self.open(folder=self.copy(f"""INSERT INTO claim(n, subject, predicate, object, record, locator, asserter, derivation, value) SELECT (SELECT max(n) + 1 FROM claim), entity, 'affects',
+            (SELECT n FROM entity WHERE id = 'purl:{BRACE}'), 1, '[""]', 'vendor:x', 'verbatim', '{{}}' FROM identifier WHERE value = 'CVE-2026-13149'"""))
+        self.assertIn("CVE-2026-13149 알 수 없음: 이 버전에서 해석하지 못하는 자료 1건", self.text(f"{BRACE}@2.1.7", build))
+        text = self.text(f"{BRACE}@2.1.0", build)
+        self.assertIn("CVE-2026-13149 영향(GitHub)", text)
+        self.assertIn("      이 버전에서 해석하지 못하는 자료 1건", text)
 
     def test_names(self):
         text = self.run_main("한컴")[1]
@@ -186,6 +253,8 @@ class QueryTest(Base):
                     FROM identifier WHERE value = 'CVE-2026-13149'"""
         build = self.open(folder=self.copy(change))
         self.assertIn("CVE-2026-13149 알 수 없음: 격리된 레코드 있음(1건)", self.text(f"{BRACE}@2.1.7", build))
+        text = self.text(XORG.format(4), self.open(folder=self.copy(change.replace("13149", "2001"))))
+        self.assertIn("CVE-2026-2001 알 수 없음: Debian: Debian 12 기본·보안 저장소의 것인지 확인하지 못함; 격리된 레코드 있음(1건)", text)
         self.assertIn("CVE-2026-13149 영향(GitHub)", self.text(f"{BRACE}@2.1.0", build))
 
     def test_control_characters_never_reach_the_terminal(self):
@@ -246,14 +315,29 @@ class SummaryTest(unittest.TestCase):
         def hint(*issues):
             claim = self.claim("1.0-1", target="purl:pkg:deb/debian/a?arch=source&distro=debian-12", asserter="debian")
             claim["value"]["scheme"] = claim["value"]["intervals"][0]["scheme"] = "deb"
-            return self.summary(claim, issues=issues, purl="pkg:deb/debian/a@1.0-2?distro=debian-12")["only_if"]
+            return self.summary(claim, *more, issues=issues, purl="pkg:deb/debian/a@1.0-2?distro=debian-12")["only_if"]
+        more = []
         self.assertIn("패키지라면", hint())
+        more = [self.claim("1", predicate="affects", asserter="vendor:x")]      # 해석하지 못하는 진술이 있어도 말하지 않는다
+        self.assertIsNone(hint())
+        more = []
         self.assertIsNone(hint({"kind": "quarantined"}))
 
     def test_ranges_in_words(self):
         value = self.claim("2.0")["value"] | {"closureAllowed": False}
         value["intervals"][0] |= {"start": "1.0", "startInclusive": False, "upperKind": "lessThanOrEqual"}
         self.assertEqual(kq.range_text(value), "1.0 초과 2.0 이하 영향; 그 밖은 영향 없음(판정에 쓰지 않음)")
+        value["intervals"] = [{"parseStatus": "skipped_git", "status": x} for x in ("affected", "unaffected", "affected")]
+        self.assertEqual(kq.range_text(value), "커밋 범위 2개 영향; 커밋 범위 1개 영향 없음; 그 밖은 영향 없음(판정에 쓰지 않음)")
+
+    def test_things_not_read_are_said_in_words(self):
+        issue = {"subject": "adv:KISA-B0000133-1", "kind": "lint", "detail": {
+            "claims": [], "rule": "KISA-TABLE", "message": "머리글이 두 줄", "record_id": "kisa:B0000133/1", "locator": ["content_html/table[4]"]}}
+        self.assertEqual(kq.issue_text(issue, "CVE-2026-1"),
+                         "KISA-B0000133-1: 표를 해석하지 못함, 원문 확인: 머리글이 두 줄 (kisa:B0000133/1 content_html/table[4])")
+        line, = kq.notice_lines({"KISA-B0000133-1": {"title": "t", "posted": "2026-01-02", "url": "u", "attachments": [], "via": "self", "state": "active",
+                                                     "fixed": 0, "images": [{"status": "stored"}, {"status": "unavailable"}]}})
+        self.assertTrue(line.endswith("[이미지 1개를 받지 못함, 원문에서 확인]"))
 
 
 class LooseNameTest(unittest.TestCase):

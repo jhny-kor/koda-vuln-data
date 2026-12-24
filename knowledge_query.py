@@ -8,6 +8,7 @@ import argparse
 import hashlib
 import json
 import re
+import signal
 import sqlite3
 import sys
 import time
@@ -97,6 +98,11 @@ class Build:
         try:
             self.manifest = json.loads((folder / "build-manifest.json").read_text(encoding="utf-8"))
             wanted, path = self.manifest["files"]["knowledge.db"], (folder / "knowledge.db").resolve()
+            self.now = now or datetime.now(UTC)
+            self.age = self.now - moment(self.manifest["built_at"])
+            self.old = self.age > timedelta(days=MAX_BUILD_DAYS)
+            self.stale = [source["id"] for source in self.manifest["sources"] if self.now - moment(
+                source["checked_at" if source["freshness"]["basis"] == "checkedAt" else "data_date"]) > timedelta(days=source["freshness"]["max_age_days"])]
             with open(path, "rb") as file:
                 actual = hashlib.file_digest(file, "sha256").hexdigest()
         except (OSError, ValueError, KeyError, TypeError) as error:
@@ -109,18 +115,16 @@ class Build:
         self.db.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, MAX_LENGTH)
         self.db.setlimit(sqlite3.SQLITE_LIMIT_EXPR_DEPTH, 100)
         self.db.set_progress_handler(lambda: time.monotonic() > self.deadline, 1_000_000)
-        self.deadline, self.now = time.monotonic() + MAX_SECONDS, now or datetime.now(UTC)
+        self.deadline, self.counted = time.monotonic() + MAX_SECONDS, {}
         meta = dict(self.db.execute("SELECT key, value FROM meta").fetchall())
+        if any(self.manifest.get(key) != meta.get(key) for key in ("build_id", "logical_hash")):
+            self.close()
+            raise Refused("매니페스트와 knowledge.db가 서로 다른 빌드의 것임")
         if meta.get("schema_version", "").partition(".")[0] != SCHEMA_MAJOR:
             self.close()
             raise Refused(f"읽을 수 없는 스키마 버전: {meta.get('schema_version')}")
         self.same_comparator = (meta["comparator_version"], meta["comparator_vectors_sha256"]) == (
             versions.COMPARATOR_VERSION, hashlib.sha256(VECTORS.read_bytes()).hexdigest() if VECTORS.exists() else None)
-        self.age = self.now - moment(self.manifest["built_at"])
-        self.old = self.age > timedelta(days=MAX_BUILD_DAYS)
-        self.stale = [source["id"] for source in self.manifest["sources"] if self.now - moment(
-            source["checked_at" if source["freshness"]["basis"] == "checkedAt" else "data_date"]) > timedelta(days=source["freshness"]["max_age_days"])]
-        self.counted = {}
 
     def close(self):
         self.db.close()
@@ -210,7 +214,7 @@ def summarize(claims, issues, target, *, evaluate=True):
     judged = []
     for (who, record, _), found in units.items():
         result, mixed = versions.combine([verdict.result for _, verdict in found])
-        reasons = sorted({verdict.reason or ("수정 버전 없음(미해결 또는 검토 중)" if who == "debian" else "원문이 알 수 없음으로 적음")
+        reasons = sorted({verdict.reason or ("수정 버전 없음(미해결 또는 검토 중)" if who == "debian" else "이 버전의 상태를 알 수 없음")
                           for _, verdict in found if verdict.result in ("not_evaluable", "unknown")})
         judged.append({"asserter": who, "record_id": record, "result": result, "mixed": sorted({v.result for _, v in found}) if mixed else None,
                        "conditional": any(v.conditional for _, v in found), "reasons": reasons, "claims": [claim for claim, _ in found]})
@@ -219,14 +223,15 @@ def summarize(claims, issues, target, *, evaluate=True):
     distro = [unit for unit in judged if unit["asserter"] in ("debian", "alpine")]
     fixed = [claim for claim in claims if claim["predicate"] == "fixed_in" and claim["asserter"] != "kisa" and claim["state"] == "active"
              and claim["object"] == target.product]
+    strange = [claim for claim in claims if claim["predicate"] not in KNOWN and claim["state"] == "active"]
     only_if = None
-    if distro and not quarantined and all(x["result"] == "not_evaluable" and any("패키지라면" in reason for reason in x["reasons"]) for x in distro):
+    if distro and not quarantined and not strange and all(x["result"] == "not_evaluable" and any("패키지라면" in reason for reason in x["reasons"]) for x in distro):
         repaired = sorted({claim["value"]["version"] for claim in fixed if claim["asserter"] in ("debian", "alpine") and claim["value"]["version"]})
         only_if = distro[0]["reasons"][0] + (f"(수정 버전 {', '.join(repaired)})" if repaired else "")
     result = ("affected" if "affected" in results else None if not used or not evaluate else
-              "unaffected" if results == {"unaffected"} and not quarantined else "unknown")
+              "unaffected" if results == {"unaffected"} and not quarantined and not strange else "unknown")
     names = component_names(target)
-    return {"result": result, "units": judged, "only_if": only_if if result == "unknown" else None, "quarantined": len(quarantined),
+    return {"result": result, "units": judged, "only_if": only_if if result == "unknown" else None, "quarantined": len(quarantined), "strange": strange,
             "no_claims": not used, "withdrawn": withdrawn, "used": used, "fixed": fixed,
             "unused": sorted({(claim["asserter"], product_key(claim)) for claim in unused}),
             "same_name": [claim for claim in unused if names & statement_names(claim)],
@@ -234,10 +239,12 @@ def summarize(claims, issues, target, *, evaluate=True):
 
 
 def reasons_of(summary):
-    """unknown인 이유를 주체와 함께."""
-    out = [f"{who(unit['asserter'])}: {', '.join(unit['reasons'])}" for unit in summary["units"] if unit["reasons"] and unit["result"] != "affected"]
+    """unknown인 이유를 주체와 함께. 배포판의 "…패키지라면 영향 없음"은 only_if일 때만 쓸 수 있는 말이다."""
+    out = [f"{who(unit['asserter'])}: {', '.join(unit['reasons'])}".replace("의 패키지라면 영향 없음", "의 것인지 확인하지 못함") for unit in summary["units"] if unit["reasons"] and unit["result"] != "affected"]
     if summary["quarantined"]:
         out.append(f"격리된 레코드 있음({summary['quarantined']}건)")
+    if summary["strange"]:
+        out.append(strange_text(summary["strange"]))
     return list(dict.fromkeys(out))
 
 
@@ -246,7 +253,8 @@ def reasons_of(summary):
 def classify(build, text):
     """입력을 (종류, 찾을 값)으로. 종류는 id, package, name."""
     text = text.strip()
-    if text.startswith("pkg:"):
+    if text[:4].lower() == "pkg:":
+        text = "pkg:" + text[4:]
         if not versions.split_purl(text):
             raise Refused(f"PURL 문법에 맞지 않음: {text}")
         return "package", text
@@ -303,8 +311,11 @@ def by_package(build, text):
             summary["only_if"], summary["hidden"] = None, "자료 오래됨"
         advisories = {claim["subject"] for unit in summary["units"] if unit["result"] == "affected" for claim in unit["claims"]
                       if claim["subject"].startswith("adv:")}
-        out["vulnerabilities"].append({"id": ident, **summary, "issues": issues, "conditions": [
-            build.condition(claim) for unit in summary["units"] if unit["conditional"] for claim in unit["claims"] if claim["value"].get("condition")],
+        for unit in summary["units"]:
+            unit["conditions"] = [x for claim in unit["claims"] for x in (
+                build.condition(claim), {"platforms": claim["value"].get("platforms")}) if x and any(x.values())]
+        out["vulnerabilities"].append({"id": ident, **summary, "issues": issues,
+            "gone": [claim for claim in claims if claim["predicate"] == "withdrawn" and claim["via"] == "self"],
             "informational": [claim for claim in claims if claim["predicate"] == "informational" and claim["object"] == target.product],
             "shared": {advisory[4:]: len(build.described(advisory)) for advisory in sorted(advisories)},
             "notices": notices(claims), "label": next((row["label"] for row in build.run(IDS, id=ident)), None)})
@@ -336,8 +347,10 @@ def by_name(build, text):
 
 
 def notices(claims):
-    """관련 KISA 공지: {공지 번호: {title, posted, url, …, via, state}}."""
-    return {claim["subject"][4:]: claim["value"] | {"via": claim["via"], "state": claim["state"]} for claim in claims if claim["predicate"] == "hasNotice"}
+    """관련 KISA 공지: {공지 번호: {title, posted, url, …, via, state, fixed}}. fixed는 공지가 어느 CVE의 것인지 적지 않은 해결 칸의 수다."""
+    fixed = Counter(claim["subject"] for claim in claims if claim["predicate"] == "fixed_in")
+    return {claim["subject"][4:]: claim["value"] | {"via": claim["via"], "state": claim["state"], "fixed": fixed[claim["subject"]]}
+            for claim in claims if claim["predicate"] == "hasNotice"}
 
 
 # ── 글자로 보이기 ─────────────────────────────────────
@@ -354,6 +367,10 @@ def who(asserter):
 
 def rank(claim):
     return next((n for n, prefix in enumerate(ORDER) if claim["asserter"].startswith(prefix)), len(ORDER)), claim["asserter"], claim["n"]
+
+
+def strange_text(claims):
+    return f"이 버전에서 해석하지 못하는 자료 {len(claims)}건"
 
 
 def mark(claim):
@@ -390,20 +407,25 @@ def interval_text(x):
 
 def range_text(value):
     shown = [interval_text(x) for x in value["intervals"] if x["parseStatus"] != "skipped_git"]
-    commits = len(value["intervals"]) - len(shown)
-    parts = shown[:SHOW] + ([f"… 구간 {len(shown) - SHOW}개 줄임"] if len(shown) > SHOW else []) + ([f"커밋 범위 {commits}개"] if commits else [])
+    commits = Counter(x["status"] for x in value["intervals"] if x["parseStatus"] == "skipped_git")
+    parts = shown[:SHOW] + ([f"… 구간 {len(shown) - SHOW}개 줄임"] if len(shown) > SHOW else []) + [
+        f"커밋 범위 {n}개 {RESULT[status]}" for status, n in sorted(commits.items())]
     if value["closure"] != "unknown":
         parts.append(f"그 밖은 {RESULT[value['closure']]}" + ("" if value["closureAllowed"] else "(판정에 쓰지 않음)"))
     if value.get("condition") or value.get("platforms"):
         parts.append("조건부" + (f": {', '.join(value['platforms'])}" if value.get("platforms") else ""))
-    parts += [f"{x['header']}: {x['text']}" for x in value.get("context", [])]
-    return "; ".join(parts) or "버전 표기 없음"
+    return "; ".join(parts + beside(value)) or "버전 표기 없음"
+
+
+def beside(value):
+    """KISA 표에서 역할이 없는 열의 원문(구분, 동작환경 등)."""
+    return [f"{x['header']}: {x['text']}" for x in value.get("context", [])]
 
 
 def fixed_text(claim):
     value = claim["value"]
     if claim["asserter"] == "kisa":
-        return f"{product_label(claim)}: {value['raw']} (KISA){mark(claim)}"
+        return f"{'; '.join([product_label(claim), *beside(value)])}: {value['raw']} (KISA){mark(claim)}"
     where = who(claim["asserter"])
     if claim["asserter"] in ("debian", "alpine") and claim["object"]:
         _, _, name, _, qualifiers = versions.split_purl(claim["object"].partition(":")[2])
@@ -426,6 +448,8 @@ def issue_text(issue, ident):
     if issue["kind"] == "conflict_verdict":
         told = ", ".join(f"{who(x['asserter'])} {RESULT[x['result']]}" for x in detail["verdicts"])
         return f"{owner}판정 충돌 {detail['product'].removeprefix('purl:')} {detail['version']}: {told}"
+    if issue["kind"] == "lint":
+        return f"{owner}{'표를 해석하지 못함, 원문 확인: ' * (detail['rule'] == 'KISA-TABLE')}{detail['message']} ({detail['record_id']} {', '.join(detail['locator'])})"
     return f"{owner}{issue['kind']} {json.dumps(detail, ensure_ascii=False)}"
 
 
@@ -472,7 +496,9 @@ def reference_text(claim):
 def notice_lines(found):
     for ident, x in sorted(found.items(), key=lambda item: (item[1]["posted"], item[0]), reverse=True):
         extra = [f"첨부 {len(x['attachments'])}개 있음, 원문에서 확인"] if any(a["status"] == "unavailable" for a in x["attachments"]) else []
-        extra += ["KISA 공지에서 언급"] if x["via"] == "mentions" else []
+        extra += [f"이미지 {n}개를 받지 못함, 원문에서 확인"] if (n := sum(image["status"] == "unavailable" for image in x["images"])) else []
+        if x["via"] == "mentions":
+            extra += ["KISA 공지에서 언급"] + [f"어느 CVE의 것인지 적히지 않은 해결 버전 {x['fixed']}건은 공지 번호로 조회"] * bool(x["fixed"])
         extra += [GONE[x["state"]]] if x["state"] in GONE else []
         yield f"{x['posted']} {ident} {x['title']} {x['url']}" + (f" [{', '.join(extra)}]" if extra else "")
 
@@ -522,18 +548,21 @@ def show_id(build, found):
     gone = {claim["n"] for claim in claims if claim["state"] in GONE}
     lines = [line for n, line in status.items() if n not in gone]
     yield from section(f"제품별 상태 {len(lines)}건", cut(lines))
+    if own.startswith("vuln:") and not lines:
+        yield "  제품의 상태를 적은 출처 없음(영향 없음이라는 뜻이 아님)"
     yield from section("해결 버전", cut(line for n, line in fixed.items() if n not in gone)
-                       or (["해결 버전을 적은 출처 없음"] if lines and not kisa else []))
+                       or (["해결 버전을 적은 출처 없음"] if lines and not kisa and not any(x["fixed"] for x in about.values()) else []))
     yield from section("KISA 제안 버전", list(dict.fromkeys(kisa)))
     yield from section("철회되거나 삭제된 레코드가 적은 제품과 해결 버전", cut(line for n, line in (status | fixed).items() if n in gone))
     yield from section("유지 관리 등 알림", cut(f"{claim['value']['type']} {product_label(claim)} — {who(claim['asserter'])}{mark(claim)}" for claim in pick["informational"]))
-    attack = {"exploit", "Exploit"}
-    for title, wanted in (("링크", False), ("공격 코드·정보로 표시된 링크", True)):
-        yield from section(title, cut(reference_text(claim) for claim in pick["hasReference"] if bool(attack & set(claim["value"].get("tags", []))) == wanted))
+    help_tags = {"patch", "vendor-advisory", "mitigation", "fix"}
+    for title, wanted in (("링크", help_tags), ("공격 코드·정보로 표시된 링크", {"exploit"})):      # 둘 다인 링크는 양쪽에 나온다
+        yield from section(title, cut(reference_text(claim) for claim in pick["hasReference"]
+                                      if wanted & {tag.lower().replace(" ", "-") for tag in claim["value"].get("tags", [])}))
     yield from section("관련 KISA 공지" if not ident.startswith("KISA-") else "공지", list(notice_lines(about)))
     yield from section("이슈", issue_lines(found["issues"], own.partition(":")[2]))
-    if strange := Counter(claim["predicate"] for claim in claims if claim["predicate"] not in KNOWN):
-        yield f"  이 버전에서 해석하지 못하는 자료 {sum(strange.values())}건"
+    if strange := [claim for claim in claims if claim["predicate"] not in KNOWN]:
+        yield f"  {strange_text(strange)}"
 
 
 def owner(claim, own):
@@ -565,11 +594,12 @@ def vulnerability_lines(x, found):
     elif x["result"] == "unknown":
         head = "알 수 없음: " + (x["only_if"] or x.get("hidden") or "; ".join(reasons_of(x)))
     elif x["no_claims"]:
-        head = "철회된 주장만 있음" if x["withdrawn"] else "알림만 있음" if x["informational"] else "이 제품에 대한 주장 없음"
+        head = ("철회된 주장만 있음" if x["withdrawn"] else "이 제품에 대한 주장 없음" if not x["informational"] else
+                "알림만 있음" if any(claim["state"] == "active" for claim in x["informational"]) else "철회된 알림만 있음")
     else:
         head = x.get("hidden") or "판정하지 않음"
     if {"affected", "unaffected"} <= by_result.keys():
-        head += " [출처끼리 충돌]"
+        head += " [판정이 서로 충돌]"
     head += "".join(f"; {who(unit['asserter'])} 원소 간 불일치({' / '.join(RESULT[r] for r in unit['mixed'])})" for unit in x["units"] if unit["mixed"])
     if x["unused"]:
         head += f". 판정에 쓰지 않은 제품 진술 {len(x['unused'])}개({', '.join(dict.fromkeys(who(name) for name, _ in x['unused']))})"
@@ -585,31 +615,35 @@ def vulnerability_lines(x, found):
         if len({r["result"] for r in x["units"]}) > 1:
             yield f"      {who(unit['asserter'])} {RESULT[unit['result']]}: " + "; ".join(range_text(claim["value"]) for claim in unit["claims"])
         if unit["conditional"]:
-            yield f"      조건에 해당하면 영향({who(unit['asserter'])}): {json.dumps(x['conditions'], ensure_ascii=False)}"
+            yield f"      조건에 해당하면 영향({who(unit['asserter'])}): " + ", ".join(
+                dict.fromkeys(json.dumps(condition, ensure_ascii=False) for condition in unit["conditions"]))
     if not found["evaluated"]:
         yield from (f"      {who(claim['asserter'])}: {range_text(claim['value'])}" for claim in x["used"])
     yield from (f"      이름이 같은 진술: {line}" for line in cut(
         (f"{who(claim['asserter'])} {product_label(claim)} {range_text(claim['value'])}" for claim in sorted(x["same_name"], key=rank)), 5))
-    for claim in x["withdrawn"]:
-        yield f"      {GONE[claim['state']]}: {who(claim['asserter'])} {claim['record_id']}"
+    yield from dict.fromkeys(f"      {GONE.get(claim['state'], '철회됨')}: {who(claim['asserter'])} {claim['record_id']}" for claim in x["gone"] + x["withdrawn"])
+    if x["strange"] and x["result"] != "unknown":
+        yield f"      {strange_text(x['strange'])}"
     for advisory, count in x["shared"].items():
         if count > 1:
             yield f"      권고 {advisory}가 취약점 {count}개를 함께 다룸"
     for claim in x["informational"]:
-        yield f"      알림: {claim['value']['type']} — {who(claim['asserter'])} {claim['record_id']}"
+        yield f"      알림: {claim['value']['type']} — {who(claim['asserter'])} {claim['record_id']}{mark(claim)}"
     yield from (f"      KISA 제안 버전 {line}" for line in cut(fixed_text(claim) for claim in x["kisa"]))
     yield from (f"      KISA 공지 {line}" for line in notice_lines(x["notices"]))
     yield from (f"      이슈: {line}" for line in issue_lines(x["issues"], x["id"]))
 
 
 def show_name(build, found):
-    yield f"{found['input']} — 이름으로 찾음"
+    yield f"{found['input']} — 이름으로 찾음" + (
+        "(번호의 형식이 아님)" if re.match(r"(CVE|GHSA|GO|RUSTSEC|DSA|KISA|CWE|CAPEC)-", found["input"].strip(), re.IGNORECASE) else "")
     if not found["found"]:
         yield "  이 자료에 없음(영향 없음이라는 뜻이 아님)"
         return
     yield from section(f"식별자가 있는 제품 {len(found['linked'])}개", cut(f"{row['name']} → {row['entity_id'].removeprefix('purl:')}" for row in found["linked"]))
     yield from section(f"이름만 있음 {len(found['named'])}개", cut(
         f"{row['name']}{' / ' + row['vendor'] if row['vendor'] else ''} (레코드 {row['records']}건)" for row in found["named"]))
+    versioned = {claim["record_id"] for subject in found["subjects"] or () for claim in subject["claims"] if claim["predicate"] != "hasNotice"}
     for subject in found["subjects"] or ():
         yield f"  {subject['id']}"
         rows = [claim for claim in subject["claims"] if claim["predicate"] != "hasNotice"]
@@ -617,9 +651,9 @@ def show_name(build, found):
             fixed_text(claim) if claim["predicate"] == "fixed_in" else f"{product_label(claim)}: "
             + (range_text(claim["value"]) if claim["predicate"] == "product_status" else claim["value"]["type"]) + f" — {who(claim['asserter'])}{mark(claim)}"
             for claim in sorted(rows, key=rank)))
-        about = notices([claim | {"via": "self"} for claim in subject["claims"]])
+        about = notices([{"via": "self"} | claim for claim in subject["claims"]])
         yield from (f"    공지 {line}" for line in notice_lines(about))
-        if about and not rows:
+        if about and versioned.isdisjoint(claim["record_id"] for claim in subject["claims"]):
             yield "    표에 제품 이름만 있고 버전 칸이 없음"
         yield from (f"    이슈: {line}" for line in issue_lines(subject["issues"], subject["id"]))
 
@@ -674,4 +708,6 @@ def answer(build, options):
 
 
 if __name__ == "__main__":
+    signal.signal(signal.SIGPIPE, signal.SIG_DFL)       # `| head`로 끊기면 조용히 끝난다
+    sys.stdout.reconfigure(errors="backslashreplace")   # 터미널이 못 쓰는 글자는 풀어서 적는다
     sys.exit(main(sys.argv[1:]))

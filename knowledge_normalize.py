@@ -1033,7 +1033,8 @@ def kisa_row(record, number, cells, context, seen):
             seen[at] = bool(rule)
             rules = ["KISA-GRID"] + [rule] * bool(rule)
             if role == "해결":
-                predicate, value = "fixed_in", {"unit": unit, "product": product, "version": found[0] if rule else None, "raw": raw}
+                predicate, value = "fixed_in", {"unit": unit, "product": product, "version": found[0] if rule else None, "raw": raw} | (
+                    {"context": context} if context else {})
             else:
                 x = {"status": "affected", "kind": "range", "scheme": "unknown", "from": at, "raw": raw} | NOWHERE | {
                     "parseStatus": "ok" if rule else found}
@@ -1048,28 +1049,35 @@ def kisa_row(record, number, cells, context, seen):
 
 
 def kisa(record, raw, post, view):
-    """공지 하나. 칸이나 표의 문제로 공지를 격리하지 않는다. view: 상세 화면 주소의 모양."""
+    """공지 하나. 칸이나 표의 문제로 공지를 격리하지 않는다. view: 상세 화면 주소의 모양. 본문을 받은 적이 없으면 originals가 비어 있다."""
     record.lenient = True
     board, _, number = record.id.removeprefix("kisa:").partition("/")
     ident, url, page = f"KISA-{board}-{number}", view.format(board=board, nttId=number), raw.decode()
-    record.subject, record.published, record.content = f"adv:{ident}", post["date"], post["contentHash"]     # 제목은 hasNotice에
-    extract = post["originals"][-1].get("form") == "extract"
-    html = page if extract else collect.BODY.search(page)[1]
+    record.subject, record.published, record.content = f"adv:{ident}", post["date"], post.get("contentHash") or [post["title"], post["date"]]     # 제목은 hasNotice에
+    got = post["originals"]
+    at = "h2" if got else "/title"
+    html = page if not got or got[-1].get("form") == "extract" else collect.BODY.search(page)[1]
     images = [{"status": "embedded"} for source in collect.ViewPage(html).images if source.startswith("data:")]
     kept = [item for item in post.get("images", []) if not item.get("former")]
     images += [{"status": "stored", "sha256": item["sha256"]} if "sha256" in item and "lost" not in item else {"status": "unavailable"}
                for item in kept]
     files = [{"name": item["name"], "status": "unavailable"} for item in post.get("attachments", [])]
     record.claim("hasNotice", None, {"title": post["title"], "posted": post["date"], "board": board, "url": url, "attachments": files,
-                                     "images": images}, "kisa", "h2")
+                                     "images": images}, "kisa", at)
+    failed = post.get("bodyError") or (None if got else {"since": None, "reason": "본문을 받은 적이 없음"})
+    for rule, message in (("kisa-missing", post["state"] == "missing" and "KISA 목록에서 빠져 확인 중인 공지"),
+                          ("kisa-unlisted", post["state"] == "unlisted" and "KISA 목록에는 없고 원문은 열리는 공지"),
+                          ("kisa-body-failed", failed and f"본문을 받지 못함: {failed['reason']}" + " (이전에 받은 본문을 씀)" * bool(got))):
+        if message:
+            record.issue("lint", "hasNotice", [at], {"rule": rule, "message": message, "locator": [at], "record_id": record.id})
     for item in post.get("attachments", []):
-        record.issue("attachment_unavailable", "hasNotice", ["h2"], {"name": item["name"], "url": url})
+        record.issue("attachment_unavailable", "hasNotice", [at], {"name": item["name"], "url": url})
     for item in kept:
         if "sha256" not in item or "lost" in item:
-            record.issue("attachment_unavailable", "hasNotice", ["h2"], {"name": item["url"].rpartition("/")[2], "url": item["url"]})
+            record.issue("attachment_unavailable", "hasNotice", [at], {"name": item["url"].rpartition("/")[2], "url": item["url"]})
     if post["state"] == "deleted":
         record.state = "removed_at_source"
-        record.claim("withdrawn", None, {"at": moment(post["deletedAt"]), "reason": None}, "kisa", "h2")
+        record.claim("withdrawn", None, {"at": moment(post["deletedAt"]), "reason": None}, "kisa", at)
     total = Counter()
     for n, table in enumerate(Tables(html).tables, 1):
         if not table["outer"]:
@@ -1078,13 +1086,13 @@ def kisa(record, raw, post, view):
     described = {claim["object"][5:] for claim in record.claims if claim["predicate"] == "describes"}
     numbers = lambda text: {x.upper() for x in re.findall(CVE, text, re.IGNORECASE)}
     in_title, in_body = numbers(post["title"]), numbers(collect.squash(html))
-    if in_title - in_body and in_body - in_title:       # 어느 쪽이 맞는지 정하지 않는다
+    if in_title - in_body and in_body - in_title:       # 본문이 없으면 걸리지 않는다. 어느 쪽이 맞는지 정하지 않는다
         record.issue("lint", "mentions", ["h2", "content_html"], {
             "rule": "KISA-CVE-MISMATCH", "record_id": record.id, "locator": ["h2", "content_html"],
             "message": f"제목의 CVE({', '.join(sorted(in_title - in_body))})가 본문에 없고 본문에는 다른 CVE가 있음"})
     for x in sorted((in_title | in_body) - described):
-        record.claim("mentions", f"vuln:{x}", None, "kisa", ["h2"] * (x in in_title) + ["content_html"] * (x in in_body), ["KISA-CVE-TEXT"])
-    if not described | in_title | in_body:              # 이 공지가 다루는, 개수를 모르는 취약점들(설계서 7.4절)
+        record.claim("mentions", f"vuln:{x}", None, "kisa", [at] * (x in in_title) + ["content_html"] * (x in in_body), ["KISA-CVE-TEXT"])
+    if got and not described | in_title | in_body:      # 이 공지가 다루는, 개수를 모르는 취약점들(설계서 7.4절)
         record.claim("describes", f"vuln:{ident}", None, "kisa", "content_html", ["KISA-ADVISORY-SET"])
     return total
 
@@ -1242,16 +1250,19 @@ def read_small(out, inputs):
 
 
 def read_kisa(out, inputs):
-    posts = json.loads(inputs.read(inputs.files("kisa")[0]["sha256"]))["posts"]
+    index, = inputs.files("kisa")
+    posts = json.loads(inputs.read(index["sha256"]))["posts"]
     source = inputs.sources["kisa"]
     views = {board["id"]: source["view"].replace("{menuNo}", board["menuNo"]) for board in source["boards"]}
     for key, post in sorted(posts.items()):
         out.count["입력 kisa"] += 1
         original = next((x for x in reversed(post["originals"]) if "lost" not in x), None)
-        collect.need(original, f"KISA {key}: 보관한 원본이 없음")
-        source_file(out, original["sha256"], "kisa", f"{key}.html", original["size"])
-        total = out.add("kisa", key, original["sha256"], ["content_html"], inputs.read(original["sha256"]), kisa,
-                        post | {"originals": [original]}, views[key.partition("/")[0]])
+        collect.need(original or post["state"] != "present" or post.get("bodyError"), f"KISA {key}: 보관한 원본이 없음")
+        file, path = (original, f"{key}.html") if original else (index, index["name"])      # 본문이 없으면 목록의 제목과 게시일만 쓴다
+        source_file(out, file["sha256"], "kisa", path, file["size"])
+        total = out.add("kisa", key, file["sha256"], ["content_html"] if original else [f"/posts/{key.replace('/', '~1')}"],
+                        inputs.read(original["sha256"]) if original else b"", kisa,
+                        post | {"originals": [original] * bool(original)}, views[key.partition("/")[0]])
         collect.need(total is not None, f"KISA {key}: 공지를 읽지 못함")    # 공지는 격리하지 않고 빌드를 멈춘다
         out.row("notice", post["date"], key, total["tables"], total["cells"], total["read"])
 

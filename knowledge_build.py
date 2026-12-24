@@ -23,7 +23,8 @@ import tempfile
 import unicodedata
 import zipfile
 from collections import Counter, defaultdict
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
+from concurrent.futures.process import BrokenProcessPool
 from datetime import UTC, datetime
 from math import ceil
 from pathlib import Path
@@ -41,7 +42,7 @@ NEED_BYTES = 8 * 10**9      # ponytail: 빌드 하나의 사용량(약 6GB)에 �
 WORKERS = max(1, (os.cpu_count() or 2) - 1)
 QUARANTINE_LIMIT, LAG_LIMIT = 0.001, 0.005
 MAX_ALIASES, MAX_GROUP = 5, 16
-RANK = {name: n for n, name in enumerate(("CVE", "GHSA", "GO", "PYSEC", "RUSTSEC", "EUVD", "JVNDB"))}
+RANK = {name: n for n, name in enumerate(("CVE", "GHSA", "GO", "RUSTSEC"))}
 KINDS = {"vuln": "vulnerability", "adv": "advisory", "purl": "product", "cpe": "product", "product": "product", "cwe": "weakness",
          "capec": "attack_pattern"}
 # 논리 해시에 넣는 표와 열. 기본 키나 명세서 6절의 순서로 읽는다
@@ -61,8 +62,9 @@ CHUNK = 500_000
 # ── 입력 스냅숏 ───────────────────────────────────────
 
 def file_hashes(root, names):
-    paths = [path for name in names for path in ([root / name] if (root / name).is_file() else sorted((root / name).rglob("*")))]
-    return {str(path.relative_to(root)): collect.file_sha(path) for path in paths if path.is_file()}
+    """저장소에 넣은 파일만 본다. .DS_Store 같은 파일이 해시를 바꾸지 않게 한다."""
+    listed = collect.git(root, "ls-files", "-z", "--", *names).decode().split("\0")
+    return {name: collect.file_sha(root / name) for name in listed if name}
 
 
 def environment():
@@ -71,8 +73,7 @@ def environment():
 
 def take_snapshot(root, now):
     """출처별 최신 실행을 입력으로 고정한다. 필수 출처가 오래됐거나 커밋하지 않은 코드면 빌드하지 않는다(설계서 6.6절)."""
-    names = [name for name in (*CODE, "curation") if (root / name).exists()]
-    changed = collect.git(root, "status", "--porcelain", "--", *names).decode().strip()
+    changed = collect.git(root, "status", "--porcelain", "--", *CODE, "curation").decode().strip()     # 지운 것도 변경이다
     need(not changed, f"커밋하지 않은 코드나 설정으로는 빌드하지 않음:\n{changed}")
     commit, tree = collect.git(root, "rev-parse", "HEAD", "HEAD^{tree}").decode().split()
     collect.load_curation(root)
@@ -92,6 +93,16 @@ def take_snapshot(root, now):
 
 def load_sources(root):
     return {source["id"]: source for source in json.loads((root / "sources.json").read_text(encoding="utf-8"))["sources"]}
+
+
+def load_deny(root):
+    """병합을 막은 별칭 쌍(설계서 10.3절): [{"ids": [둘], "reason", "url", "by", "date"}]."""
+    path = root / "curation/alias-deny.json"
+    items = json.loads(path.read_text(encoding="utf-8")) if path.exists() else []
+    for item in items:
+        need(isinstance(item, dict) and all(item.get(field) for field in ("reason", "url", "by", "date")) and isinstance(item.get("ids"), list)
+             and len(item["ids"]) == 2 and all(isinstance(x, str) for x in item["ids"]), f"alias-deny.json 항목이 틀림: {item}")
+    return {frozenset(item["ids"]) for item in items}
 
 
 def input_hash(entry):
@@ -122,7 +133,7 @@ def merge_aliases(rows, states, advisories, deny=frozenset()):
             continue
         cves = [states.get(f"cvelist:{x}") for x in (a, b) if x.startswith("CVE-")]
         reason = ("철회된 레코드" if states[record] != "active" else "권고 자신의 별칭" if record.partition(":")[2] in advisories
-                  else "advisory" if {a, b} & advisories else "unknown_cve" if not all(cves) else "rejected_cve" if set(cves) - {"active"}
+                  else "advisory" if {a, b} & advisories else "unknown_cve" if not all(cves) else "rejected_cve" if set(cves) - {"active", "quarantined"}
                   else "too_many_aliases" if per_record[record] > MAX_ALIASES else "denied" if frozenset((a, b)) in deny else None)
         if not reason:
             parent[find(a)] = find(b)
@@ -365,7 +376,8 @@ class Merge:
         self.representative, self.rejected, self.alias_count = merge_aliases(self.aliases, self.states, advisories, deny)
         self.entities = {self.canonical(entity) for entity in raw}
         # 병합하지 않은 별칭과 격리된 레코드의 ID도 찾을 수 있어야 한다
-        for ident in {x for ids, _ in self.rejected for x in ids} | {x for row in self.quarantine for x in row[4]}:
+        aliases = [(x, record) for a, b, relation, record in self.aliases if relation == "alias" for x in (a, b)]
+        for ident in {x for x, _ in aliases} | {x for row in self.quarantine for x in row[4]}:
             if ident not in advisories and normalize.OWN_ID.fullmatch(ident):
                 self.entities.add(self.canonical(f"vuln:{ident}") if not ident.startswith("DSA-") else f"adv:{ident}")
         self.identifiers = {}
@@ -375,6 +387,14 @@ class Merge:
                 need(self.identifiers.setdefault(ident, entity) == entity, f"ID 하나가 엔터티 둘에 이어짐: {ident}")
         for ident, first in self.representative.items():
             need(self.identifiers.setdefault(ident, f"vuln:{first}") == f"vuln:{first}", f"ID 하나가 엔터티 둘에 이어짐: {ident}")
+        # 권고가 자신의 별칭으로 적은, 우리가 받지 않는 출처의 ID(TROVE 등)
+        # ponytail: 두 권고가 같은 ID를 적으면 앞의 권고로만 찾는다. 지금 자료에는 없다
+        for ident, record in aliases:
+            if record.partition(":")[2] in advisories:
+                self.identifiers.setdefault(ident, f"adv:{record.partition(':')[2]}")
+        self.lost_aliases = sorted({x for x, _ in aliases} - self.identifiers.keys())
+        self.useless_deny = sorted(sorted(pair) for pair in deny if len({self.identifiers.get(x) for x in pair}) < 2
+                                   or not any(pair == {a, b} for a, b, relation, _ in self.aliases if relation == "alias"))
 
     def canonical(self, entity):
         prefix, _, ident = entity.partition(":")
@@ -464,7 +484,7 @@ def fill_database(db, merge, buckets, snapshot, sources):
     upstream = dict(rows_of(merge.results, "upstream"))
     fill("source", sorted((name, x["publisher"], x["authority"], x["terms"]["license"], f"{x['terms']['notice']} ({x['terms']['url']})",
                            snapshot["inputs"][name]["dataDate"], upstream.get(name) or snapshot["inputs"][name].get("git", {}).get("commit")
-                           or snapshot["inputs"][name]["files"][0]["name"]) for name, x in sources.items()))
+                           or snapshot["inputs"][name]["dataDate"]) for name, x in sources.items()))
     files = {}
     for sha, *rest in sorted(rows_of(merge.results, "file")):
         files.setdefault(sha, rest)
@@ -563,10 +583,10 @@ class Report:
     def __init__(self, overrides):
         self.checks, self.overrides, self.used = [], overrides, []
 
-    def add(self, ident, observed, limit=None, ok=True, source=None, items=()):
-        """ok가 None이면 보고만 한다. 허용 기록은 source가 있는 기준 초과에만 쓴다."""
+    def add(self, ident, observed, limit=None, ok=True, source=None, items=(), final=False):
+        """ok가 None이면 보고만 한다. 허용 기록은 source가 있는 기준 초과에만 쓰고, final이면 쓰지 못한다."""
         status = "report" if ok is None else "pass" if ok else "fail"
-        if status == "fail" and source and (used := [x for x in self.overrides if x["source"] == source and x["check"] == ident]):
+        if status == "fail" and source and not final and (used := [x for x in self.overrides if x["source"] == source and x["check"] == ident]):
             status, self.used = "overridden", self.used + used
         self.checks.append({"id": ident, "source": source, "status": status, "observed": observed, "limit": limit, "items": list(items)[:200]})
 
@@ -613,7 +633,7 @@ def check_database(path, merge, refs, report):
         states = dict(db.execute("SELECT id, state FROM record WHERE source_id = 'cvelist'"))
         found["병합 근거"] = [value for value, entity in ids.items() if entity != f"vuln:{value}" and entity.startswith("vuln:")
                           and not (any(ids.get(other) == entity for other in links[value])
-                                   and (not entity.startswith("vuln:CVE-") or states.get(f"cvelist:{entity[5:]}") == "active"))][:20]
+                                   and (not entity.startswith("vuln:CVE-") or states.get(f"cvelist:{entity[5:]}") in ("active", "quarantined")))][:20]
         noted = {(entity, json.loads(detail)["record_id"]) for entity, detail in db.execute(
             "SELECT e.id, detail FROM issue i JOIN entity e ON e.n = i.subject WHERE i.kind = 'quarantined'")}
         kept = {ident for (ident,) in db.execute("SELECT id FROM record WHERE state = 'quarantined'")}
@@ -626,18 +646,21 @@ def check_database(path, merge, refs, report):
 def check_counts(count, snapshot, merge, database, report):
     """건수 대사, 출처끼리 맞춰 보기, 보고용 건수."""
     for name, entry in snapshot["inputs"].items():
-        expected = entry["counts"]["records"] + sum(entry["counts"].get(x, 0) for x in ("categories", "views"))
+        expected = entry["counts"]["records"] + sum(entry["counts"].get(x, 0) for x in (
+            "categories", "views", "missing", "unlisted", "deleted"))       # CWE, KISA는 records에 이것들이 빠져 있다
         got = count[f"항목 {name}"] if name == "alpine" else count[f"입력 {name}"]
         kept, bad = count[f"정규 {name}"], count[f"격리 {name}"]
         left = sum(n for key, n in count.items() if key.startswith(f"제외레코드 {name} "))
-        report.add("수집한 건수와 읽은 건수", got, expected, got == expected, name)
-        report.add("입력 = 정규 + 격리 + 제외", [count[f"입력 {name}"], kept, bad, left], 0, count[f"입력 {name}"] == kept + bad + left)
+        report.add("수집한 건수와 읽은 건수", got, expected, got == expected, name, final=True)
+        report.add("입력 = 정규 + 격리 + 제외", [count[f"입력 {name}"], kept, bad, left], 0, count[f"입력 {name}"] == kept + bad + left, name, final=True)
         limit = 0 if name == "kisa" else QUARANTINE_LIMIT
         report.add("격리 비율", bad, limit, bad <= limit * count[f"입력 {name}"], name, [row[:2] for row in merge.quarantine if row[0].startswith(f"{name}:")])
         if entry["stale"]:
             report.add("오래된 자료", entry["dataDate"], entry["freshness"]["maxAgeDays"], None, name)
         if entry.get("warnings"):
             report.add("수집할 때의 주의", len(entry["warnings"]), None, None, name, entry["warnings"])
+    gone = sorted(ident for ident, state in merge.states.items() if state == "removed_at_source")
+    report.add("원문이 삭제된 KISA 공지", len(gone), None, None, "kisa", gone)
     notices = sorted(rows_of(merge.results, "notice"), reverse=True)[:30]
     tables = [row for row in notices if row[2]]
     cells, read = sum(row[3] for row in tables), sum(row[4] for row in tables)
@@ -656,10 +679,12 @@ def check_counts(count, snapshot, merge, database, report):
     odd = {x for x in cve["kev"] if cve["cvelist"].get(x) != "active"}
     report.add("공개된 CVE가 아닌 KEV 항목", len(odd), None, None, "kev", sorted(odd))
     report.add("별칭", merge.alias_count, None, None)
+    report.add("쓰이지 않거나 다른 길로 이어진 alias-deny.json 항목", len(merge.useless_deny), 0, not merge.useless_deny, items=merge.useless_deny)
+    report.add("찾을 수 없는 별칭", len(merge.lost_aliases), None, None, items=merge.lost_aliases)
     linked = Counter(f"{row[0]} {'CVE' if merge.canonical(row[8]).startswith('vuln:CVE-') else row[8].partition(':')[0]}"
                      for row in merge.records.values() if row[8])
     report.add("레코드가 이어진 엔터티", dict(sorted(linked.items())), None, None)
-    for prefix in ("규칙", "구간", "제외", "주장"):
+    for prefix in ("규칙", "구간", "제외", "제외레코드", "주장"):
         report.add(prefix, {key[len(prefix) + 1:]: n for key, n in sorted(count.items()) if key.startswith(prefix + " ") and n}, None, None)
     report.add("식별자에 이어지지 않은 제품 진술(KISA-PRODUCT 전)", count["식별자에 이어지지 않은 제품 진술"], None, None)
     report.add("이슈", dict(sorted(database["issues"].items())), None, None)
@@ -712,18 +737,16 @@ def compute(root, snapshot, folder, work, report, *, workers=WORKERS, backwards=
             for name, entry in snapshot["inputs"].items() if entry.get("git")]
     jobs += [("l1", (job, root, snapshot, sources, work)) for job in normalize.jobs(snapshot)]
     context = multiprocessing.get_context("spawn")
-    pool = (lambda *args: context.Pool(workers, *args)) if workers else InProcess
+    pool = (lambda *args: Workers(workers, context, *args)) if workers else InProcess
     with pool() as first:
-        results = [x for x in first.imap(first_stage, jobs[::-1] if backwards else jobs, chunksize=1) if x]
+        results = [x for x in first.map(first_stage, jobs[::-1] if backwards else jobs) if x]
     (work / "cves.zip").unlink()
-    deny = root / "curation/alias-deny.json"
-    deny = {frozenset(item["ids"]) for item in json.loads(deny.read_text(encoding="utf-8"))} if deny.exists() else set()
-    merge = Merge(results, deny)
+    merge = Merge(results, load_deny(root))
     inactive = frozenset(ident for ident, state in merge.states.items() if state != "active")
     path = folder / "knowledge.db"
     with pool(start_worker, (inactive,)) as second:
-        database = write_database(path, merge, second.imap(merge_bucket, [job for _, job in merge.jobs()], chunksize=1), snapshot, sources)
-        logical, refs = logical_hash(path, database["tables"], lambda function, jobs: second.imap(function, jobs, chunksize=1))
+        database = write_database(path, merge, second.map(merge_bucket, [job for _, job in merge.jobs()]), snapshot, sources)
+        logical, refs = logical_hash(path, database["tables"], second.map)
     with contextlib.closing(sqlite3.connect(path)) as db, db:
         db.execute("INSERT INTO meta VALUES('logical_hash', ?)", (logical,))
     count = Counter()
@@ -737,6 +760,13 @@ def compute(root, snapshot, folder, work, report, *, workers=WORKERS, backwards=
     return {"logical_hash": logical, "schema_hash": database["schema_hash"], "tables": database["tables"], "sources": counts, "quarantined": lost}
 
 
+class Workers(ProcessPoolExecutor):
+    """작업 프로세스가 죽으면 기다리지 않고 BrokenProcessPool이 난다. 실패하면 남은 작업을 버린다."""
+
+    def __exit__(self, *error):
+        self.shutdown(cancel_futures=True)
+
+
 class InProcess:
     """작은 자료(시험)는 프로세스를 띄우지 않고 차례로 돌린다."""
 
@@ -746,7 +776,7 @@ class InProcess:
 
     __enter__ = lambda self: self
     __exit__ = lambda self, *error: None
-    imap = staticmethod(lambda function, jobs, chunksize: map(function, jobs))
+    map = staticmethod(map)
 
 
 def write_json(path, data):
@@ -791,7 +821,7 @@ def build(root, snapshot, *, workers=WORKERS):
             "previous_logical_hash": None, "schema_version": SCHEMA_VERSION, "comparator_version": versions.COMPARATOR_VERSION,
             "comparator_vectors_sha256": snapshot["builder"]["files"]["schema/version-vectors.json"],
             "counts": {"sources": result["sources"], "tables": result["tables"]}, "logical_hash": result["logical_hash"],
-            "schema_hash": result["schema_hash"], "overrides": report.used, "last_scrub": scrub and scrub["at"],
+            "schema_hash": result["schema_hash"], "overrides": report.used, "last_scrub": scrub,
             "files": {name: collect.file_sha(done / name) for name in ("knowledge.db", "quarantined-ids.json", "validation-report.json")},
             "sources": [{"id": name, "data_date": x["dataDate"], "checked_at": x["checkedAt"], "freshness": {
                 "basis": x["freshness"]["basis"], "max_age_days": x["freshness"]["maxAgeDays"]}} for name, x in snapshot["inputs"].items()],
@@ -809,6 +839,8 @@ def rebuild(root, target):
     """새 프로세스, 다른 폴더, 다른 해시 시드·시간대·로캘, 거꾸로 읽는 순서, 네트워크 차단으로 다시 만든다."""
     path = target / "build-manifest.json"
     manifest = json.loads(path.read_text(encoding="utf-8"))
+    for name, sha in manifest["files"].items():
+        need(collect.file_sha(target / name) == sha, f"{name}이 매니페스트와 다름")
     with tempfile.TemporaryDirectory() as folder:
         code = [sys.executable, str(root / "knowledge_build.py"), "--again", str(path)]
         done = subprocess.run(["/usr/bin/sandbox-exec", "-p", "(version 1)(allow default)(deny network*)", *code], cwd=folder,
@@ -850,7 +882,7 @@ def main(arguments):
             else:
                 print(build(ROOT, take_snapshot(ROOT, datetime.now(UTC))))
         return 0
-    except (Fail, OSError, ValueError) as error:
+    except (Fail, OSError, ValueError, BrokenProcessPool) as error:
         print(f"빌드하지 못함: {error}", file=sys.stderr)
         return 2
 

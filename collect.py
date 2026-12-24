@@ -1293,6 +1293,10 @@ def verify(store: Store) -> int:
     bad = [path.name for path in damaged]
     if "kisa" in runs and store.posts() is None:
         problems.append("kisa: state/kisa-index.json이 없음")
+    try:
+        wanted |= store.built()
+    except Fail as error:
+        problems.append(str(error))
     for name, data in runs.items():
         run, repository = data["runs"][-1], store.raw / "git" / name
         if run.get("git"):
