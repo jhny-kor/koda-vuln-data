@@ -317,6 +317,25 @@ class QueryTest(Base):
         self.assertEqual(([x["name"] for x in found["linked"]], [x["name"] for x in found["named"]], found["subjects"]),
                          (["apache log4j"], ["apache log4j", "apache log4j2"], None))
 
+    def test_one_of_the_names_can_be_picked(self):
+        """이름이 여럿이라 목록만 나올 때 화면은 이름과 공급자로 하나를 고른다."""
+        rows = kq.by_name(self.build, "log4j")["named"]
+        self.assertGreater(len(rows), 1)
+        for row in rows:
+            found = kq.by_name(self.build, row["name"], row["vendor"])
+            self.assertEqual([found["exact"][key] for key in ("name", "vendor", "records")], [row[key] for key in ("name", "vendor", "records")])
+            self.assertEqual(found["total"], len(found["subjects"]))
+            for subject in found["subjects"]:                                                     # 공지는 그 취약점의 것 모두(명세서 9.1절)
+                self.assertEqual(list(subject["notices"]), list(kq.notices(kq.by_id(self.build, subject["id"])["claims"])))
+            self.assertIn("KISA-B0000133-1", found["subjects"][0]["notices"])
+        self.assertIsNone(kq.by_name(self.build, rows[0]["name"], "없는 공급자")["subjects"])
+        self.assertEqual(len(kq.by_name(self.build, "log4j", limit=1)["named"]), 1)
+
+    def test_a_part_of_the_vulnerabilities_can_be_read(self):
+        for found in (kq.by_package(self.build, f"{LOG4J}@2.14.1", pick=lambda numbers: []), kq.by_product(self.build, "cpe:2.3:a:apache:log4j", pick=lambda numbers: numbers[1:]),
+                      kq.by_name(self.build, "한컴오피스 2022", pick=lambda numbers: [])):
+            self.assertEqual((found["total"], found.get("vulnerabilities", found.get("subjects"))), (1, []))
+
     def test_notices_are_found_by_title(self):
         """CVE도 제품 표도 없는 공지가 "이 자료에 없음"이 되면 안 된다."""
         build = self.open(folder=self.copy("DELETE FROM named_product; DELETE FROM name_index;"))
@@ -327,6 +346,11 @@ class QueryTest(Base):
         self.assertEqual(self.run_main("한컴 오피스 보안")[0], 0)
         for text in ("2022", "한컴 오피스2022"):                                                  # 제목에는 없고 제품 표에만 있는 글자
             self.assertEqual(list(kq.by_name(self.build, text)["notices"]), ["KISA-B0000133-2"])
+        table, = kq.by_name(self.build, "단말")["notices"]                                         # 제품 이름으로 읽지 않은 열(구분)에만 있는 글자
+        self.assertIn(table, kq.naming(self.build, {"단말"}))
+        place = self.open(folder=self.copy("UPDATE claim SET value = replace(value, '구분', '동작환경')"))
+        self.assertIn(table, kq.by_name(place, "단말")["notices"])
+        self.assertFalse(kq.naming(place, {"단말"}))                                                # 제품이 도는 곳은 제품의 이름이 아니다
         self.assertNotIn("fixed", found["notices"]["KISA-B0000133-2"])                              # 세지 않은 칸 수를 0으로 적지 않는다
         self.assertFalse(kq.by_name(self.build, "없는이름")["notices"])
 
@@ -342,6 +366,7 @@ class QueryTest(Base):
     def test_control_characters_never_reach_the_terminal(self):
         _, text, _ = self.run_main("CVE-2026-13149")
         self.assertIn(r"제목: brace \x1b[31m\u202e", text)
+        self.assertEqual(kq.safe("모든\xa0OS\n둘째 줄"), "모든 OS 둘째 줄")
         self.assertTrue(all(c.isprintable() or c == "\n" for c in text))
         _, text, _ = self.run_main("CVE-2026-13149", "--json")
         self.assertTrue(text.isascii())
@@ -549,7 +574,7 @@ class SummaryTest(unittest.TestCase):
 
 class LooseNameTest(unittest.TestCase):
     def test_component_names(self):
-        for purl, want in {"pkg:golang/github.com/containerd/containerd/v2@1": {"v2", "containerd", "github-com-containerd-containerd-v2",
+        for purl, want in {"pkg:golang/github.com/containerd/containerd/v2@1": {"containerd", "github-com-containerd-containerd-v2",
                                                                                   "github-com-containerd-containerd"},
                            "pkg:maven/org.x/y_z@1": {"y-z", "org-x-y-z"}, "pkg:npm/%40a/b@1": {"b", "@a-b"}}.items():
             self.assertEqual(kq.component_names(kv.component(purl)), want)

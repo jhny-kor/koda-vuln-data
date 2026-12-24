@@ -114,6 +114,14 @@ class VerdictTest(unittest.TestCase):
         self.assertEqual(self.judge([span(start="1.0.0", startInclusive=False)], "1.0.0"), "unaffected")
         self.assertEqual(self.judge([{**exact("x"), "kind": "all"}], "이상한 값"), "affected")
 
+    def test_long_version_is_not_read_and_not_kept(self):
+        """누구나 넣을 수 있는 값이다. 긴 버전은 판정하지 않고, 자료의 버전을 기억하는 곳에 쌓지도 않는다."""
+        rows = [span("affected", None, "2.15.0", scheme="maven")]
+        kept = kv.parse.cache_info().currsize
+        for version, want in {"2.14.0" + "-" * 200 + "1": "affected", "2.14.0" + "-" * 900 + "1": "not_evaluable", "9" + "1a" * 400: "not_evaluable"}.items():
+            self.assertEqual(self.judge(rows, version, kind="maven"), want, len(version))
+        self.assertLessEqual(kv.parse.cache_info().currsize, kept + 1)  # 구간의 끝 값만
+
     def test_changes(self):
         rows = [span("affected", "1.0.0", "3.0.0", changes=[{"at": "2.5.0", "status": "affected"}, {"at": "2.0.0", "status": "unaffected"}])]
         for version, want in {"1.5.0": "affected", "2.0.0": "unaffected", "2.4.0": "unaffected", "2.5.0": "affected"}.items():

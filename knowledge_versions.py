@@ -321,6 +321,12 @@ def parse(scheme, version):
         return None
 
 
+@lru_cache(maxsize=64)
+def _asked(scheme, version):
+    """조회 버전. 아무나 넣을 수 있는 값이라 길이를 막고, 자료의 버전과 섞어 오래 기억하지 않는다."""
+    return parse.__wrapped__(scheme, version) if len(version) <= 256 else None
+
+
 def compare(scheme, a, b):
     """-1, 0, 1. 하나라도 해석할 수 없으면 None."""
     x, y = parse(scheme, a), parse(scheme, b)
@@ -437,7 +443,7 @@ Verdict = namedtuple("Verdict", "result conditional reason")
 def interval_verdict(value, kind, version):
     """조건을 보지 않고 구간만 본 결과: (결과, 이유)."""
     scheme, accepted = LOOKUP.get(kind, (None, set()))
-    query = parse(scheme, version) if scheme else None
+    query = _asked(scheme, version) if scheme else None
     pending, reasons, compared = set(), [], 0
 
     def result(status):
