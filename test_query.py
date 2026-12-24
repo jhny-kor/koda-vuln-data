@@ -262,6 +262,19 @@ class QueryTest(Base):
         self.assertEqual(([x["name"] for x in found["linked"]], [x["name"] for x in found["named"]], found["subjects"]),
                          (["apache log4j"], ["apache log4j", "apache log4j2"], None))
 
+    def test_notices_are_found_by_title(self):
+        """CVE도 제품 표도 없는 공지가 "이 자료에 없음"이 되면 안 된다."""
+        build = self.open(folder=self.copy("DELETE FROM named_product; DELETE FROM name_index;"))
+        for text in ("한컴오피스", "한컴 오피스 보안"):
+            found = kq.find(build, text)
+            self.assertEqual((found["found"], found["linked"], found["named"], list(found["notices"])), (True, [], [], ["KISA-B0000133-2"]))
+        self.assertIn("KISA 공지 1건\n    2026-01-02 KISA-B0000133-2 한컴오피스 보안 업데이트 권고 http", "\n".join(kq.show_name(build, found)))
+        self.assertEqual(self.run_main("한컴 오피스 보안")[0], 0)
+        for text in ("2022", "한컴 오피스2022"):                                                  # 제목에는 없고 제품 표에만 있는 글자
+            self.assertEqual(list(kq.by_name(self.build, text)["notices"]), ["KISA-B0000133-2"])
+        self.assertNotIn("fixed", found["notices"]["KISA-B0000133-2"])                              # 세지 않은 칸 수를 0으로 적지 않는다
+        self.assertFalse(kq.by_name(self.build, "없는이름")["notices"])
+
     def test_quarantined_record_makes_it_unknown(self):
         change = """INSERT INTO issue SELECT 1 + (SELECT max(n) FROM issue), 'quarantined', entity, '', '{"record_id": "x", "reason": "y"}'
                     FROM identifier WHERE value = 'CVE-2026-13149'"""

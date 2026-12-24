@@ -67,13 +67,18 @@ SELECT c.* FROM named_product u JOIN claim k ON k.record = u.record JOIN claim_r
 WHERE u.name_key = :name AND u.vendor_key = :vendor
   AND k.predicate IN ('product_status', 'fixed_in', 'hasNotice') ORDER BY c.n;
 """
+NOTICES = """\
+SELECT c.*, k.record IN (SELECT record FROM named_product WHERE instr(replace(name_key, ' ', ''), replace(:key, ' ', '')) > 0) AS in_table
+FROM entity e JOIN claim k ON k.subject = e.n AND k.predicate = 'hasNotice' JOIN claim_row c ON c.n = k.n
+WHERE e.id GLOB 'adv:KISA-*' ORDER BY c.n;
+"""
 BY_PRODUCT = """\
 SELECT DISTINCT s.id AS subject FROM claim c JOIN entity s ON s.n = c.subject
 WHERE c.object = (SELECT n FROM entity WHERE id = :product)
   AND c.predicate IN ('product_status', 'fixed_in', 'informational', 'affects', 'doesNotAffect', 'fixedIn', 'underInvestigationFor')
 ORDER BY s.id;
 """
-SPEC_QUERIES = (BY_ID, CONDITION, IDS, ISSUES, BY_NAME, BY_NAMED, NAMED_CLAIMS, BY_PRODUCT)   # 명세서와 글자까지 같다(시험에서 확인)
+SPEC_QUERIES = (BY_ID, CONDITION, IDS, ISSUES, BY_NAME, BY_NAMED, NAMED_CLAIMS, NOTICES, BY_PRODUCT)   # 명세서와 글자까지 같다(시험에서 확인)
 
 ID_FORMS = re.compile(r"CVE-[0-9]{4}-[0-9]{4,19}|GHSA(-[23456789cfghjmpqrvwx]{4}){3}|GO-[0-9]{4}-[0-9]{4,}|RUSTSEC-[0-9]{4}-[0-9]{4}"
                       r"|DSA-[0-9]+-[0-9]+|KISA-B[0-9]{7}-[0-9]{1,12}|CWE-[0-9]+|CAPEC-[0-9]+")
@@ -329,7 +334,11 @@ def by_name(build, text):
     key = versions.name_key(text)
     linked, named = build.run(BY_NAME, key=key, limit=-1), build.run(BY_NAMED, key=key, limit=-1)
     exact = [row for row in linked + named if row["name"] == key]
-    out = {"key": key, "found": bool(linked or named), "linked": linked, "named": named, "subjects": None}
+    # CVE도 제품 표도 없는 공지는 제목으로만 찾을 수 있다. 제목에서 제품을 정하지는 않는다(설계서 8.7절 7번)
+    written = [claim | {"via": "self"} for claim in build.claims(NOTICES, key=key)
+               if claim.pop("in_table") or key.replace(" ", "") in versions.name_key(claim["value"]["title"]).replace(" ", "")]
+    about = {ident: {k: v for k, v in x.items() if k not in ("affected", "fixed")} for ident, x in notices(written).items()}   # 칸은 읽지 않아 세지 않는다
+    out = {"key": key, "found": bool(linked or named or about), "linked": linked, "named": named, "notices": about, "subjects": None}
     if len(exact) == 1:
         row = exact[0]
         if "entity_id" in row:
@@ -651,6 +660,7 @@ def show_name(build, found):
     yield from section(f"식별자가 있는 제품 {len(found['linked'])}개", cut(f"{row['name']} → {row['entity_id'].removeprefix('purl:')}" for row in found["linked"]))
     yield from section(f"이름만 있음 {len(found['named'])}개", cut(
         f"{row['name']}{' / ' + row['vendor'] if row['vendor'] else ''} (레코드 {row['records']}건)" for row in found["named"]))
+    yield from section(f"제목이나 제품 표에 이 글자가 있는 KISA 공지 {len(found['notices'])}건", list(notice_lines(found["notices"])))
     versioned = {claim["record_id"] for subject in found["subjects"] or () for claim in subject["claims"] if claim["predicate"] != "hasNotice"}
     for subject in found["subjects"] or ():
         yield f"  {subject['id']}"
