@@ -74,6 +74,27 @@ class QueryTest(Base):
         for text in ("CVE-1999-0001", "pkg:npm/nothing@1", "없는이름"):
             self.assertIn("영향 없음이라는 뜻이 아님", self.run_main(text)[1])
 
+    def test_issues_are_sentences(self):
+        for kind, detail, want in (
+                ("conflict_severity", {"version": "3.1", "values": {"nist-nvd": ["9.7"]}, "recomputed": "9.8"}, "CVSS 3.1 점수가 벡터로 다시 계산한 값과 다름: NVD 9.7, 다시 계산하면 9.8"),
+                ("conflict_fixed", {"product": "purl:pkg:golang/a", "values": {"github": ["1", "2"], "go-security": ["3"]}, "notation_only": False},
+                 "해결 버전이 출처마다 다름 pkg:golang/a: GitHub 1·2, Go 3"),
+                ("conflict_identity", {"products": {"github": ["pkg:golang/a"], "go-security": ["pkg:golang/b"]}},
+                 "같은 취약점의 패키지를 출처마다 다르게 적음: GitHub pkg:golang/a, Go pkg:golang/b"),
+                ("alias_rejected", {"ids": ["GHSA-x", "CVE-1"], "reason": "unknown_cve"}, "같은 취약점이라고 적었지만 잇지 않은 번호 GHSA-x, CVE-1 (CVE 자료에 없는 번호)"),
+                ("source_lag", {"present_in": ["nvd"], "missing_in": ["cvelist"]}, "NVD에만 있고 CVE Program에는 없는 번호"),
+                ("dangling_id", {"id": "CVE-1", "record_ids": ["ghsa:GHSA-x"]}, "어느 출처에도 내용이 없는 번호 CVE-1 (ghsa:GHSA-x에 적힘)")):
+            self.assertEqual(kq.issue_text({"subject": "vuln:CVE-1", "kind": kind, "detail": {"claims": []} | detail}, "CVE-1"), want)
+
+    def test_caller_that_checked_the_hash_does_not_read_the_file_twice(self):
+        folder = self.copy("UPDATE claim SET derivation = 'verbatim' WHERE n = 1")
+        manifest = json.loads((folder / "build-manifest.json").read_text())
+        (folder / "build-manifest.json").write_text(json.dumps(manifest | {"files": {"knowledge.db": "0" * 64}}))
+        self.assertRaises(kq.Refused, kq.Build, folder, NOW)
+        build = kq.Build(folder, NOW, hashed=True)
+        self.addCleanup(build.close)
+        self.assertTrue(kq.by_id(build, "CVE-2021-44228")["found"])
+
     def test_changed_file_is_not_opened(self):
         folder = self.copy("UPDATE claim SET derivation = 'verbatim' WHERE n = 1")
         self.open(folder=folder)
@@ -177,7 +198,7 @@ class QueryTest(Base):
         self.assertEqual(code, 0)
         for part in ("해시 확인됨, 서명은 확인하지 않음", "제목: Apache Log4j2 JNDI", "다른 ID: GHSA-jfh8-c2jp-5v3q", "CVSS 3.1 10.0 HIGH", "KEV) 등재 2021-12-10",
                      "CWE-502 — CNA", "해석 못 함, 원문", "2.15.0 (GitHub)", "cpe:2.3:a:apache:log4j (Apache Log4j): 2.15.0 이상 (KISA) [이름을 규칙으로 이음]",
-                     "2026-01-02 KISA-B0000133-1", "conflict_severity"):
+                     "2026-01-02 KISA-B0000133-1", "점수가 출처마다 다름: CNA 10.0, NVD 9.7"):
             self.assertIn(part, text)
         self.assertEqual(text.count("https://example.com/both (exploit, patch) — CNA"), 2)      # 패치이면서 공격 코드인 링크
         text = self.run_main("CVE-2026-1002")[1]
@@ -188,7 +209,7 @@ class QueryTest(Base):
     def test_notice_without_a_cve(self):
         text = self.run_main("KISA-B0000133-2")[1]
         for part in ("제목: 한컴오피스 보안 업데이트 권고", "번호가 적히지 않은 취약점들", "한컴오피스 2022 (이름만 있음): 12.0.0.2 (KISA)",
-                     "첨부 1개 있음, 원문에서 확인", "attachment_unavailable"):
+                     "첨부 1개 있음, 원문에서 확인", "받지 못한 첨부나 이미지, 원문에서 확인: a.pdf"):
             self.assertIn(part, text)
 
     def test_versions_of_a_notice_that_only_mentions_the_cve(self):
@@ -228,6 +249,39 @@ class QueryTest(Base):
             (SELECT n FROM record WHERE id = 'cvelist:CVE-2026-2001'), '[""]', 'cve-program', 'verbatim', '{"at":null,"reason":null}'
             FROM identifier WHERE value = 'CVE-2026-2001'"""))
         self.assertIn("철회됨: CVE Program cvelist:CVE-2026-2001", self.text("pkg:apk/alpine/avahi@0.8-r1?distro=alpine-3.22", build))
+
+    def test_a_withdrawn_advisory_does_not_withdraw_the_cve(self):
+        build = self.open(folder=self.copy("""INSERT INTO claim(n, subject, predicate, object, record, locator, asserter, derivation, value) SELECT (SELECT max(n) + 1 FROM claim), entity, 'withdrawn', NULL,
+            (SELECT n FROM record WHERE id LIKE 'ghsa:GHSA-jfh8%'), '["/withdrawn"]', 'github', 'verbatim', '{"at":"2026-01-01","reason":null}'
+            FROM identifier WHERE value = 'CVE-2021-44228'"""))
+        text = "\n".join(kq.show_id(build, kq.by_id(build, "CVE-2021-44228")))
+        self.assertIn("GitHub의 GHSA-jfh8-c2jp-5v3q 기록만 철회됨(CVE-2021-44228의 철회는 아님): 2026-01-01, 이유 적히지 않음", text)
+        self.assertNotIn("철회됨 CVE-2021-44228", text)
+
+    def test_kisa_versions_of_a_notice_on_several_cves_say_so(self):
+        log4j, notice = "(SELECT entity FROM identifier WHERE value = 'CVE-2021-44228')", "(SELECT n FROM entity WHERE id = 'adv:KISA-B0000133-1')"
+        moved = f"UPDATE claim SET subject = {notice} WHERE predicate = 'fixed_in' AND asserter = 'kisa' AND subject = {log4j};"
+        line = "2.15.0 이상 (KISA) [이름을 규칙으로 이음]"
+        shown = lambda build, ident: "\n".join(kq.show_id(build, kq.by_id(build, ident)))
+        several = self.open(folder=self.copy(moved))
+        for text in (shown(several, "CVE-2021-44228"), self.text(f"{LOG4J}@2.10.0", several)):
+            self.assertIn(f"{line} [KISA-B0000133-1 공지에 어느 CVE의 것인지 적히지 않음]\n", text)
+        alone = self.open(folder=self.copy(moved + f"DELETE FROM claim WHERE predicate = 'describes' AND subject = {notice} AND object != {log4j};"))
+        self.assertIn(f"{line}, KISA-B0000133-1\n", shown(alone, "CVE-2021-44228"))     # CVE 하나만 다룬 공지의 값은 그 CVE의 것이다
+        self.assertNotIn("어느 CVE의 것인지 적히지 않음]", self.text(f"{LOG4J}@2.10.0", alone))
+        self.assertIn(f"{line}, CVE-2021-44228\n", shown(self.build, "KISA-B0000133-1"))      # KISA가 CVE를 적은 값은 공지 번호로 찾아도 그 CVE의 것이다
+
+    def test_an_old_build_does_not_repeat_the_builders_verdicts(self):
+        lines = lambda build: [line for line in kq.show_id(build, kq.by_id(build, "GHSA-6666-6666-6666")) if "판정 충돌" in line]
+        self.assertTrue(any("영향 없음" in line for line in lines(self.build)))
+        old = lines(self.open(NOW + timedelta(days=40)))
+        self.assertTrue(old and not any("영향" in line for line in old), old)
+        text = self.text("pkg:golang/example.com/x/v2@v2.2.5", self.open(NOW + timedelta(days=40)))
+        self.assertIn("Go 자료 오래됨: ", text)
+        self.assertNotIn("Go 영향 없음", text)
+        unit = {"asserter": "cna:a", "result": "affected", "mixed": ["affected", "unaffected"]}
+        for old, want in ((False, "영향(CNA); CNA 원소 간 불일치(영향 / 영향 없음)"), (True, "영향(CNA); CNA 원소 간 불일치")):
+            self.assertEqual(kq.headline({"result": "affected", "units": [unit], "old": old}), want)
 
     def test_platforms_are_part_of_the_condition(self):
         change = f"""UPDATE claim SET value = json_set(value, '$.platforms', json('["Linux"]'), '$.closureAllowed', json('false'))
@@ -474,6 +528,14 @@ class SummaryTest(unittest.TestCase):
         value["intervals"] = [{"parseStatus": "skipped_git", "status": x} for x in ("affected", "unaffected", "affected")] + [
             {"parseStatus": "skipped_git", "status": "affected", "changes": [{"at": "abc", "status": "unaffected"}]}]
         self.assertEqual(kq.range_text(value), "커밋 범위 2개 영향; 커밋 범위 1개 영향(중간에 상태가 바뀜); 커밋 범위 1개 영향 없음; 그 밖은 영향 없음(판정에 쓰지 않음)")
+
+    def test_long_ranges_and_unread_versions(self):
+        value = self.claim("2.0")["value"] | {"closureAllowed": False, "closure": "unknown"}
+        value["intervals"] = [value["intervals"][0] | {"parseStatus": "version_syntax"}] * 22
+        self.assertTrue(kq.range_text(value).endswith("… 구간 2개 줄임"))
+        self.assertEqual(kq.range_text(value, None).count("해석 못 함"), 22)
+        unit = {"asserter": "github", "reasons": ["version_syntax, 다른 버전 체계"], "result": "not_evaluable"}
+        self.assertEqual(kq.reasons_of({"units": [unit], "quarantined": 0, "strange": []}), ["GitHub: 버전 표기가 그 체계에 맞지 않음, 다른 버전 체계"])
 
     def test_things_not_read_are_said_in_words(self):
         issue = {"subject": "adv:KISA-B0000133-1", "kind": "lint", "detail": {
