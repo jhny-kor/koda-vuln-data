@@ -82,7 +82,7 @@
     - rpm: rpm-version(7)의 `~`, `^` 규칙
     - apk: apk-package(5)
     - Maven: ComparableVersion. Maven 버전마다 결과가 달라 기준 버전 하나를 고정합니다.
-  - PEP 440은 `packaging.version`을 들여와 쓰되, `SpecifierSet`은 쓰지 않습니다. `<2.0`이 `2.0rc1`을 빼먹기 때문입니다.
+  - PEP 440은 규격대로 직접 구현합니다([knowledge_versions.py](knowledge_versions.py)). `packaging`의 `SpecifierSet`은 쓰지 않습니다. `<2.0`이 `2.0rc1`을 빼먹기 때문입니다.
   - `python-debian`은 GPL이라 쓰지 않습니다.
   - univers는 개발·CI에서 결과를 대조하는 용도로만 씁니다.
 - **국산 제품:** 대응표의 제품마다 검토된 버전 문법을 둡니다. 예를 들어 "V1.0.3 build 12"를 순서 있는 값으로 바꾸는 정규식과, 그 순서의 근거가 되는 공급자 문서를 함께 적습니다. 문법이 없으면 정확히 같은 버전만 일치로 봅니다.
