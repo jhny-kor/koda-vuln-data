@@ -85,7 +85,7 @@ class SpecQueries(unittest.TestCase):
         found = self.run_spec("GROUP BY name_key", key="제품", limit=9)
         self.assertEqual([("제품 가", "공급자", 1)], [(row["name"], row["vendor"], row["total"]) for row in found])
         rows = self.run_spec("u.name_key = :name", name="제품 가", vendor="공급자")
-        self.assertEqual([(CVE, "fixed_in", "kisa:B0000133/1")], [(row["subject"], row["predicate"], row["record_id"]) for row in rows])
+        self.assertEqual([(NOTICE, "hasNotice", "kisa:B0000133/1"), (CVE, "fixed_in", "kisa:B0000133/1")], [(row["subject"], row["predicate"], row["record_id"]) for row in rows])
 
         self.assertEqual(1, self.db.execute("SELECT count(*) FROM name_fts WHERE name_fts MATCH '\"og4\"'").fetchone()[0])
 

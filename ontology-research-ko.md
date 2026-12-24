@@ -94,7 +94,7 @@
 - **epoch 위치:** rpm은 `epoch` 한정자, deb는 버전 안에 있습니다. 버전을 뗄 때 둘 다 처리합니다.
 - **CPE↔purl 연결:** 권위 있는 대응 자료는 없습니다. 아래 두 가지만 자동 연결로 인정합니다(초안 5 검토에서 Red Hat `repository-to-cpe.json`은 저장소→제품 흐름 대응이라 제외).
   - 한 CVE 5 `affected[]` 원소 안에 CPE와 purl이 함께 있는 경우(CVE 5.2 `packageURL` + `cpes`)
-  - KODA 대응표 (GHSA의 purl과 같은 CVE의 CPE를 잇는 것은 추론이라 제외)
+  - KODA 대응표 (GHSA의 purl과 같은 CVE의 CPE를 잇는 것은 추론이라 제외. 2026-12-24에 더한 `KISA-PRODUCT`는 같은 CVE의 CPE와 이름의 낱말이 모두 맞을 때, 그리고 그렇게 이어진 이름의 다른 행만 이으며 판정에는 쓰지 않음. 설계서 10.4절)
   - SCANOSS purl2cpe는 대응표 후보 제안에만 씁니다.
 
 ### 2.5 NVD 의존도 조정 [확인]
