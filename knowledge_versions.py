@@ -5,6 +5,7 @@
 """
 
 import re
+import unicodedata
 from collections import namedtuple
 from functools import cmp_to_key, lru_cache
 from itertools import zip_longest
@@ -331,6 +332,13 @@ def compare(scheme, a, b):
 # ── PURL → 제품 ID (명세서 4절) ─────────────────────────
 
 Component = namedtuple("Component", "product version type note")
+
+
+def name_key(text):
+    """이름 검색 키(설계서 8.8절): NFKC, 소문자, 공백 하나."""
+    return " ".join(unicodedata.normalize("NFKC", text).lower().split())
+
+
 # 이름의 대소문자를 구분하지 않는 유형. NuGet은 purl 규격과 다르지만 패키지 ID에 대소문자 구분이 없다
 _LOWER = {"composer", "github", "bitbucket", "hex", "deb", "apk", "nuget"}
 _DISTRO = {("deb", "debian"): re.compile(r"debian-([0-9]+)(?:\.[0-9]+)*"),

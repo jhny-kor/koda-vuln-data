@@ -218,7 +218,7 @@
                 "programRoutines": {"type": "array"},
                 "cpes": {"type": "array"},
                 "functions": {"type": "object"},
-                "last_known_affected_version_range": {"type": "string"}
+                "last_known_affected_version_range": {"type": "array", "items": {"type": "string"}, "minItems": 1, "uniqueItems": true}
               }
             }
           },
