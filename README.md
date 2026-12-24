@@ -2,7 +2,7 @@
 
 KODA가 쓰는 취약점 자료의 수집·정제 설계와 자료 명세서입니다. 맥미니의 작업 폴더는 `~/Documents/security-data`이고, 받은 원본도 이 폴더에 저장하지만 git에는 올리지 않습니다.
 
-- 설계: [vulnerability-knowledge-design-ko.md](vulnerability-knowledge-design-ko.md) (초안 5.21)
+- 설계: [vulnerability-knowledge-design-ko.md](vulnerability-knowledge-design-ko.md) (초안 5.22)
 - 자료 명세서: [vulnerability-data-spec-ko.md](vulnerability-data-spec-ko.md). Tracker는 이 문서를 보고 구현합니다
 - 기계가 읽는 정의: [schema/knowledge.sql](schema/knowledge.sql), [schema/claim-value.schema.json](schema/claim-value.schema.json), [sources.json](sources.json)
 - 양자내성암호 적용 대상: [pqc-application-scope-ko.md](pqc-application-scope-ko.md)
@@ -101,7 +101,7 @@ python3 knowledge_package.py make <빌드 ID> <KEY_ID> <키 폴더>
   | Debian OVAL(12, 13) | 138,406(DSA 1,536) | Alpine secdb(3.22~3.25) | 45,518 |
 
   KISA는 사이트의 총 게시물 수와 같습니다. 첨부 106개는 이름만 기록했습니다.
-- **구현:** 수집기, 비교기, 정규화, 빌더, 조회 명령(1~3단계)을 구현했고, 출처 12개 전체로 `knowledge.db`를 만들어 확인했습니다(주장 7,253,103건, 4.9GB, 설계서 10.8절). 국산 제품 대응표도 넣었습니다(설계서 10.4절). 4단계는 반입 파일을 만들고 서명하는 명령과 Tracker의 반입·되돌리기까지 구현했습니다(설계서 11.1~11.4절). 남은 것은 실제 서명 키, Tracker 화면, 통합 파일에 함께 넣기, 이전 반입본과의 비교입니다.
+- **구현:** 수집기, 비교기, 정규화, 빌더, 조회 명령(1~3단계)을 구현했고, 출처 12개 전체로 `knowledge.db`를 만들어 확인했습니다(주장 7,253,103건, 4.9GB, 설계서 10.8절). 국산 제품 대응표도 넣었습니다(설계서 10.4절). 4단계는 반입 파일을 만들고 서명하는 명령과 Tracker의 반입·되돌리기와 관리 화면까지 구현했습니다(설계서 11.1~11.4절). 남은 것은 실제 서명 키, Tracker의 취약점 근거 화면과 검색 화면, 통합 파일에 함께 넣기, 이전 반입본과의 비교입니다.
 - **백업:** 하지 않습니다(2026-12-24 결정, 설계서 6.7절).
 - **기다리는 것:** KISA에 이용조건과 첨부 받는 방법을 문의합니다. 문의문은 아직 보내지 않았습니다(설계서 12절 9·10번).
 - **환경:** 디스크 여유 약 49GB(빌드 하나가 약 5GB를 차지함), Python SQLite 3.54.1(FTS5 trigram 사용 가능). `grype`는 설치돼 있지 않습니다.
