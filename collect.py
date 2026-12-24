@@ -4,6 +4,7 @@
   python3 collect.py [출처 …] [--force]   수집. 출처를 적지 않으면 전부
   python3 collect.py --status             출처별 기준일, 경과일, 마지막 실패
   python3 collect.py --verify             보관 중인 원본 전체의 해시 점검
+  python3 collect.py --backup 폴더        다른 디스크의 폴더에 백업하고 다시 읽어 확인
 
 종료 코드: 0 성공, 1 실패·오래된 출처나 손상된 원본이 있음, 2 실행하지 못함
 """
@@ -25,6 +26,7 @@ import shutil
 import string
 import subprocess
 import sys
+import tarfile
 import time
 import tomllib
 import urllib.error
@@ -44,6 +46,7 @@ KEEP_RUNS = 3
 MAX_DROP = 0.005            # 건수 급감과 첫 수집 기준의 허용 비율
 MAX_SECONDS = 3600          # 요청 하나(또는 git 명령 하나)의 전체 시간 상한
 MIN_FREE_BYTES = 10 * 10**9
+BACKUP_DAYS = 7
 WORKERS = min(6, os.cpu_count() or 1)
 CVE = re.compile(r"CVE-[0-9]{4}-[0-9]{4,19}")
 DSA = re.compile(r"DSA-[0-9]+-[0-9]+")
@@ -142,6 +145,19 @@ class Store:
         folder.mkdir(parents=True)
         for path in paths:
             path.replace(folder / (path.name if name == "objects" else file_sha(path)))
+
+    def scan(self) -> tuple[set[str], list[str]]:
+        """객체를 모두 다시 읽어 멀쩡한 것과 손상된 것으로 나눈다. 손상된 것은 격리 폴더로 옮긴다."""
+        good, damaged = set(), []
+        for path in sorted((self.raw / "objects").glob("*/*")):
+            if SHA256.fullmatch(path.name):
+                if self.good(path.name):
+                    good.add(path.name)
+                else:
+                    damaged.append(path)
+        if damaged:
+            self.quarantine("objects", damaged)
+        return good, [path.name for path in damaged]
 
     def trim(self):
         """검사에 실패한 받은 파일은 출처마다 최근 2회분, 최대 30일만 둔다."""
@@ -1259,6 +1275,12 @@ def status(store: Store, sources: list[dict], now: datetime) -> int:
             print(f"{name:8} 받은 적 없음")
         if last.get("result") in ("failed", "interrupted"):
             print(f"         마지막 시도 {'실패' if last['result'] == 'failed' else '중단'}({last.get('at')}): {last.get('reason', '')}")
+    try:
+        saved = store.read("backup")
+        print("백업     " + (f"{'오래됨' if age(saved['at'], now) > timedelta(days=BACKUP_DAYS) else '정상'}  {saved['at'][:16]}Z  {saved['folder']}"
+                           if saved else "한 적 없음"))
+    except (Fail, KeyError, TypeError, ValueError) as error:
+        print(f"백업     기록을 읽지 못함: {error}")
     if attempts and entry is attempts.get("-"):
         print(f"마지막 명령을 실행하지 못함({entry.get('at')}): {entry.get('reason', '')}")
     return 1 if stale else 0
@@ -1268,16 +1290,8 @@ def verify(store: Store) -> int:
     """보관 중인 원본을 모두 다시 읽어 해시를 확인한다. 손상된 것은 옮겨 두고 다음 수집이 다시 받게 한다."""
     git(store.root, "version")          # git 자체의 문제를 저장소 손상으로 보지 않는다
     runs = store.runs()
-    wanted, damaged, present, problems = store.referenced(runs), [], set(), []
-    for path in sorted((store.raw / "objects").glob("*/*")):
-        if SHA256.fullmatch(path.name):
-            if store.good(path.name):
-                present.add(path.name)
-            else:
-                damaged.append(path)
-    if damaged:
-        store.quarantine("objects", damaged)
-    bad = [path.name for path in damaged]
+    wanted, problems = store.referenced(runs), []
+    present, bad = store.scan()
     if "kisa" in runs and store.posts() is None:
         problems.append("kisa: state/kisa-index.json이 없음")
     for name, data in runs.items():
@@ -1298,6 +1312,57 @@ def verify(store: Store) -> int:
     return 1 if bad or report["missing"] or problems else 0
 
 
+def backup(store: Store, folder: Path, now: datetime) -> int:
+    """원본 전부와 state/, kisa/, raw/git을 더한다(설계서 6.7절). 전에 백업한 것은 지우거나 덮어쓰지 않는다."""
+    # ponytail: 빌더(3단계)가 생기면 shipped.json과 반입한 빌드의 매니페스트·보고서도 넣는다
+    there, missing, copied, runs = Store(folder), [], set(), store.runs()
+    # 상태가 없으면 무엇이 빠졌는지 알 수 없어, 빈 백업이 끝난 백업처럼 보인다
+    need(runs and store.posts(), "수집 기록(state/)이나 KISA 글 목록이 없음. 먼저 복원하거나 수집해야 함")
+    problems = [f"{name}: 수집 기록이 없음" for name in COLLECT if name not in runs]
+    problems += [f"{name}: git 작업 저장소가 없음" for name, data in runs.items()
+                 if data["runs"][-1].get("git") and not (store.raw / "git" / name).is_dir()]
+    need((folder / "snapshots").is_dir() or all(path.name.startswith(".") for path in folder.iterdir()),
+         f"비어 있지 않고 백업 폴더도 아님: {folder}")
+    shutil.rmtree(there.tmp, ignore_errors=True)
+    for path in (folder / "snapshots", there.raw / "objects", there.tmp):
+        path.mkdir(parents=True, exist_ok=True)
+    try:
+        good, bad = there.scan()
+        here = {path.name for path in (store.raw / "objects").glob("*/*") if SHA256.fullmatch(path.name)}
+        for sha in sorted((store.referenced(runs) | here) - good):
+            if not store.good(sha):
+                missing.append(sha)
+                continue
+            part = there.temp()
+            shutil.copyfile(store.object(sha), part)
+            need(file_sha(part) == sha, f"복사본이 원본과 다름: {sha}")
+            there.put(part, sha)
+            copied.add(sha)
+        part = there.temp()
+        with tarfile.open(part, "w:gz") as tar:
+            for name in ("state", "kisa", "raw/git"):
+                if (store.root / name).exists():
+                    tar.add(store.root / name, name)
+        with tarfile.open(part) as tar:
+            for item in tar:
+                need(item.isdir() or hashlib.file_digest(tar.extractfile(item), "sha256").hexdigest() == file_sha(store.root / item.name),
+                     f"묶음의 파일이 원본과 다름: {item.name}")
+        with open(part, "rb") as file:
+            os.fsync(file.fileno())
+        snapshot = folder / "snapshots" / f"{now.strftime('%Y%m%dT%H%M%SZ')}.tar.gz"
+        need(not snapshot.exists(), f"이미 있는 백업: {snapshot}")
+        part.replace(snapshot)
+    finally:
+        shutil.rmtree(there.tmp, ignore_errors=True)
+    report = {"at": now.isoformat(timespec="seconds"), "folder": str(folder), "snapshot": snapshot.name,
+              "objects": len(good | copied), "copied": len(copied), "bad": bad, "lost": sorted(set(bad) - copied),
+              "missing": missing, "problems": problems}
+    if not missing and not problems:    # 빠진 것이 있으면 끝난 백업으로 적지 않는다
+        store.write("backup", report)
+    print(json.dumps(report, ensure_ascii=False, indent=1))
+    return 1 if bad or missing or problems else 0
+
+
 def main(arguments: list[str]) -> int:
     parser = argparse.ArgumentParser(description="취약점 자료 수집기")
     parser.add_argument("source", nargs="*", help="수집할 출처(없으면 전부)")
@@ -1305,6 +1370,7 @@ def main(arguments: list[str]) -> int:
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--status", action="store_true", help="출처별 상태만 표시")
     mode.add_argument("--verify", action="store_true", help="보관 중인 원본 전체 점검")
+    mode.add_argument("--backup", type=Path, metavar="폴더", help="다른 디스크에 이미 있는 폴더에 백업")
     options = parser.parse_args(arguments)
     store = Store(ROOT)
     try:
@@ -1318,6 +1384,10 @@ def main(arguments: list[str]) -> int:
         with store.lock():
             if options.verify:
                 return verify(store)
+            if options.backup:
+                need(options.backup.is_dir(), f"백업 폴더가 없음(디스크가 연결됐는지 확인): {options.backup}")
+                need(options.backup.stat().st_dev != ROOT.stat().st_dev, f"원본과 같은 볼륨에는 백업하지 않음: {options.backup}")
+                return backup(store, options.backup.resolve(), datetime.now(UTC))
             commit = committed(ROOT)
             accepted, rebaseline = load_curation(ROOT)
             free = shutil.disk_usage(ROOT).free

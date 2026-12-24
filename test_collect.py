@@ -9,6 +9,7 @@ import os
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 import unittest
 import urllib.error
@@ -95,6 +96,17 @@ class Base(unittest.TestCase):
     def write(self, name, data):
         self.store.tmp.mkdir(exist_ok=True)         # 잠금이 끝나면 치워지는 폴더
         self.store.write(name, data)
+
+    def fill(self):
+        """kev만 받은 저장소를 출처를 모두 받은 것처럼 만든다. KISA 글 원본도 하나 둔다."""
+        for name in collect.COLLECT:
+            if name != "kev":
+                shutil.copy(self.root / "state/kev.json", self.root / f"state/{name}.json")
+        self.store.tmp.mkdir(exist_ok=True)
+        page = self.store.temp()
+        page.write_bytes(b"page")
+        self.store.put(page, sha(b"page"))
+        self.write("kisa-index", {"posts": {"B1/1": {"originals": [{"sha256": sha(b"page")}]}}})
 
     def run_state(self, name):
         return self.store.read(name)["runs"][-1]
@@ -488,6 +500,125 @@ class StateTest(Base):
         for text in ("epss     상태를 읽지 못함", "kev      정상", "마지막 시도 중단"):
             self.assertIn(text, out.getvalue())
 
+    def backup(self, now=NOW):
+        folder = self.root / "disk"
+        folder.mkdir(exist_ok=True)
+        with self.store.lock(), contextlib.redirect_stdout(io.StringIO()) as out:
+            code = collect.backup(self.store, folder, now)
+        return code, json.loads(out.getvalue()), collect.Store(folder)
+
+    def test_backup_restores_into_an_empty_folder(self):
+        digest = self.serve([1000, 1001, 1002])
+        self.run_source(self.item)
+        self.fill()
+        for name in ("kisa/B1/1.json", "raw/git/ghsa/HEAD"):
+            (self.root / name).parent.mkdir(parents=True)
+            (self.root / name).write_text(name)
+        code, report, there = self.backup()
+        self.assertEqual((code, report["copied"], report["objects"]), (0, len(self.objects()), len(self.objects())))
+        new = self.root / "new"
+        shutil.copytree(there.raw, new / "raw")
+        with tarfile.open(there.root / "snapshots/20261223T150000Z.tar.gz") as tar:
+            tar.extractall(new, filter="data")
+        restored = collect.Store(new)
+        with restored.lock(), contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(collect.verify(restored), 0)
+        self.assertTrue(restored.good(digest) and restored.good(sha(b"page")))
+        self.assertEqual(restored.read("kev"), self.store.read("kev"))
+        for name in ("kisa/B1/1.json", "raw/git/ghsa/HEAD"):
+            self.assertEqual((new / name).read_text(), name)
+
+    def test_backup_only_adds(self):
+        first = self.serve([1000, 1001, 1002])
+        self.run_source(self.item)
+        self.fill()
+        self.backup()
+        self.store.object(first).unlink()               # 여기서 없어져도 백업에 있으면 빠진 것이 아니다
+        self.assertEqual(self.backup(NOW + timedelta(days=1))[:1], (0,))
+        second = self.serve([1000, 1001, 1002, 1003])
+        self.run_source(self.item)
+        code, _, there = self.backup(NOW + timedelta(days=2))
+        self.assertEqual((code, there.good(first), there.good(second)), (0, True, True))
+        self.assertEqual(len(list((there.root / "snapshots").iterdir())), 3)
+        self.assertFalse(there.tmp.exists())
+        with self.assertRaisesRegex(collect.Fail, "이미 있는 백업"):
+            self.backup(NOW + timedelta(days=2))
+
+    def test_backup_finds_damage_on_both_sides(self):
+        digest = self.serve([1000, 1001, 1002])
+        self.run_source(self.item)
+        self.fill()
+        there = self.backup()[2]
+        there.object(digest).chmod(0o644)
+        there.object(digest).write_bytes(b"broken")
+        code, report, there = self.backup(NOW + timedelta(days=1))
+        self.assertEqual((code, report["bad"], report["lost"], report["copied"], there.good(digest)), (1, [digest], [], 1, True))
+        self.assertEqual(len(list((there.raw / "quarantine/objects").glob("*/*"))), 1)
+        page = sha(b"page")
+        there.object(digest).chmod(0o644)
+        there.object(digest).write_bytes(b"broken")
+        self.store.object(digest).unlink()              # 백업은 손상, 여기는 없음
+        there.object(page).unlink()
+        self.store.object(page).chmod(0o644)
+        self.store.object(page).write_bytes(b"broken")  # 백업은 없음, 여기는 손상
+        code, report, there = self.backup(NOW + timedelta(days=2))
+        self.assertEqual((code, report["lost"], report["missing"]), (1, [digest], sorted([digest, page])))
+        self.assertFalse(there.object(digest).exists() or there.object(page).exists())
+        self.assertEqual(self.store.read("backup")["at"], (NOW + timedelta(days=1)).isoformat())     # 빠진 것이 있으면 완료로 적지 않는다
+
+    def test_backup_without_state_is_not_complete(self):
+        self.serve([1000, 1001, 1002])
+        self.run_source(self.item)
+        with self.assertRaisesRegex(collect.Fail, "KISA 글 목록이 없음"):
+            self.backup()
+        self.assertEqual(list((self.root / "disk").iterdir()), [])
+        self.fill()
+        (self.root / "state/kev.json").unlink()
+        ghsa = self.store.read("ghsa")
+        ghsa["runs"][-1]["git"] = {"commit": "c", "tree": "t"}
+        self.write("ghsa", ghsa)
+        stray = self.store.temp()
+        stray.write_bytes(b"stray")
+        self.store.put(stray, sha(b"stray"))            # 어느 기록에도 없는 원본도 백업한다
+        code, report, there = self.backup()
+        self.assertEqual((code, there.good(sha(b"stray"))), (1, True))
+        self.assertEqual(report["problems"], ["kev: 수집 기록이 없음", "ghsa: git 작업 저장소가 없음"])
+        self.assertIsNone(self.store.read("backup"))
+
+    def test_backup_refuses_a_folder_with_other_files(self):
+        self.serve([1000, 1001, 1002])
+        self.run_source(self.item)
+        self.fill()
+        (self.root / "disk/raw/tmp").mkdir(parents=True)
+        with self.assertRaisesRegex(collect.Fail, "백업 폴더도 아님"):
+            self.backup()
+        self.assertTrue((self.root / "disk/raw/tmp").exists())
+
+    def test_backup_checks_the_snapshot(self):
+        self.serve([1000, 1001, 1002])
+        self.run_source(self.item)
+        self.fill()
+        real = tarfile.TarFile.add
+
+        def add(tar, path, name, *rest, **options):
+            real(tar, path, name, *rest, **options)
+            if name == "state":
+                (self.root / "state/kev.json").write_text("{}")
+        with mock.patch.object(tarfile.TarFile, "add", add), \
+                self.assertRaisesRegex(collect.Fail, "묶음의 파일이 원본과 다름"):
+            self.backup()
+        self.assertEqual(list((self.root / "disk/snapshots").iterdir()), [])
+
+    def test_backup_rejects_a_bad_copy(self):
+        self.serve([1000, 1001, 1002])
+        self.run_source(self.item)
+        self.fill()
+        with mock.patch("shutil.copyfile", side_effect=lambda source, target: Path(target).write_bytes(b"x")), \
+                self.assertRaisesRegex(collect.Fail, "복사본이 원본과 다름"):
+            self.backup()
+        self.assertIsNone(self.store.read("backup"))
+        self.assertEqual(list((self.root / "disk/raw/objects").glob("*/*")), [])
+
 
 class MainTest(Base):
     """명령 전체. 가짜 저장소에서 kev만 수집한다."""
@@ -523,6 +654,27 @@ class MainTest(Base):
         self.web.pages[KEV_URL] = (404, None)
         self.assertEqual((self.main("kev", "--force"), self.logged()["result"]), (1, "failed"))
         self.assertEqual(self.main("없는출처"), 2)
+
+    def test_backup_needs_another_disk(self):
+        self.assertEqual(self.main("kev"), 0, self.output)
+        self.main("--status")
+        self.assertIn("백업     한 적 없음", self.output)
+        self.assertEqual(self.main("--backup", str(self.root / "없음")), 2)
+        self.assertIn("백업 폴더가 없음", self.output)
+        folder = self.root / "disk"
+        folder.mkdir()
+        self.assertEqual(self.main("--backup", str(folder)), 2)
+        self.assertIn("같은 볼륨", self.output)
+        self.fill()
+        self.assertEqual(list(folder.iterdir()), [])
+        real = Path.stat
+        with mock.patch.object(Path, "stat", lambda path, **options: mock.Mock(st_dev=-1, st_mode=real(path).st_mode)
+                               if path == folder else real(path, **options)):
+            self.assertEqual(self.main("--backup", str(folder)), 0, self.output)
+        for change, text in (({}, "정상"), ({"at": "2020-01-01T00:00:00+00:00"}, "오래됨"), ({"at": None}, "기록을 읽지 못함")):
+            self.write("backup", self.store.read("backup") | change)
+            self.main("--status")
+            self.assertIn(f"백업     {text}", self.output)
 
     def test_refuses_and_logs(self):
         with mock.patch("shutil.disk_usage", return_value=mock.Mock(free=1)):
