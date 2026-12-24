@@ -399,8 +399,10 @@ def by_product(build, text):
                      "UNION ALL SELECT id FROM entity WHERE id = :id AND kind = 'product'", id=ident)
     out = {"product_id": ident, "version_ignored": bool(rest), "subjects": None} | (about_product(build, rows[0]["id"]) if rows else {})
     names = out["product"]["names"] if "product" in out else spoken_names(ident)
-    out |= {"notices": naming(build, names)} | left_out(build, () if "product" in out else names)       # 대응표는 이름만 적힌 진술까지 이미 이었다
-    return out | {"found": bool(out["subjects"] or out["notices"])}
+    out |= {"notices": naming(build, names)} | left_out(build, names)
+    if "product" in out:
+        del out["same_name_records"]                       # 대응표는 이름만 적힌 진술을 이미 이었다. 못 이은 것은 빌드 보고서에 있다
+    return out | {"found": bool(out["subjects"])}          # 이름이 같은 공지가 있다고 이 제품을 찾은 것은 아니다
 
 
 def about_product(build, product):

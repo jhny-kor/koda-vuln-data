@@ -361,7 +361,7 @@ class TableQueryTest(Base):
             self.assertEqual((found["found"], found["notices"]), (False, {}))
             self.assertIn("  이 제품 ID는 이 자료에 없음(영향 없음이라는 뜻이 아님)", list(kq.show_product(self.build, found)))
         found = kq.find(self.build, "cpe:2.3:a:apache:apache_log4j")                                           # ID는 없지만 이름이 공지에 있다
-        self.assertEqual((found["found"], found["subjects"], list(found["notices"])), (True, None, ["KISA-B0000133-1"]))
+        self.assertEqual((found["found"], found["subjects"], list(found["notices"])), (False, None, ["KISA-B0000133-1"]))
 
     def test_packages_do_not_change(self):
         found = {x["id"]: x for x in kq.by_package(self.build, f"{LOG4J}@2.14.0")["vulnerabilities"]}["CVE-2021-44228"]
@@ -388,6 +388,9 @@ class TangledTableQueryTest(Base):
         self.assertEqual(found["exact"]["entity_id"], "product:log4j")
         self.assertEqual([x["id"] for x in found["subjects"]],
                          ["CVE-2021-44228", "CVE-2026-3004", *(f"KISA-B0000302-{n}" for n in (10, 12, 16, 17))])
+        for name in ("Apache Log4j2", "product:log4j"):         # 이 제품의 다른 이름이 제목에만 있는 공지도
+            self.assertIn("KISA-B0000302-14", kq.find(self.build, name)["notices"])
+        self.assertNotIn("same_name_records", kq.find(self.build, "product:log4j"))
         text = "\n".join(kq.show_name(self.build, found))
         self.assertIn("cpe:2.3:a:other:apache_log4j2: 3.0 미만 영향 — NVD", text)              # 번호로 이은 CVE는 다른 제품의 진술도 보인다
         self.assertIn("공지 2026-01-02 KISA-B0000302-12 본문만 있는 공지", text)
