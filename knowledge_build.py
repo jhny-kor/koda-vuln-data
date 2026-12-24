@@ -61,6 +61,11 @@ CHUNK = 500_000
 
 # ── 입력 스냅숏 ───────────────────────────────────────
 
+def need_committed(root):
+    changed = collect.git(root, "status", "--porcelain", "--", *CODE, "curation").decode().strip()     # 지운 것도 변경이다
+    need(not changed, f"커밋하지 않은 코드나 설정으로는 빌드하지 않음:\n{changed}")
+
+
 def file_hashes(root, names):
     """저장소에 넣은 파일만 본다. .DS_Store 같은 파일이 해시를 바꾸지 않게 한다."""
     listed = collect.git(root, "ls-files", "-z", "--", *names).decode().split("\0")
@@ -73,8 +78,7 @@ def environment():
 
 def take_snapshot(root, now):
     """출처별 최신 실행을 입력으로 고정한다. 필수 출처가 오래됐거나 커밋하지 않은 코드면 빌드하지 않는다(설계서 6.6절)."""
-    changed = collect.git(root, "status", "--porcelain", "--", *CODE, "curation").decode().strip()     # 지운 것도 변경이다
-    need(not changed, f"커밋하지 않은 코드나 설정으로는 빌드하지 않음:\n{changed}")
+    need_committed(root)
     commit, tree = collect.git(root, "rev-parse", "HEAD", "HEAD^{tree}").decode().split()
     collect.load_curation(root)
     store, inputs = collect.Store(root), {}
@@ -99,6 +103,7 @@ def load_deny(root):
     """병합을 막은 별칭 쌍(설계서 10.3절): [{"ids": [둘], "reason", "url", "by", "date"}]."""
     path = root / "curation/alias-deny.json"
     items = json.loads(path.read_text(encoding="utf-8")) if path.exists() else []
+    need(isinstance(items, list), "alias-deny.json이 목록이 아님")
     for item in items:
         need(isinstance(item, dict) and all(item.get(field) for field in ("reason", "url", "by", "date")) and isinstance(item.get("ids"), list)
              and len(item["ids"]) == 2 and all(isinstance(x, str) for x in item["ids"]), f"alias-deny.json 항목이 틀림: {item}")
@@ -449,6 +454,11 @@ class Merge:
         for ident, reason, _, _, related in self.quarantine:
             for entity in {self.identifiers[x] for x in related}:
                 yield entity, "quarantined", "", {"record_id": ident, "reason": reason}
+        named = defaultdict(list)               # 철회된 레코드만 적은 별칭에는 주장이 없어, 어느 레코드가 적었는지 여기에 남긴다
+        for a, b, relation, record in self.aliases:
+            if relation == "alias":
+                named[a].append(record)
+                named[b].append(record)
         own = {ident.partition(":")[2] for ident, row in self.records.items() if row[0] in ("ghsa", "go", "rustsec")}
         for entity in self.entities:
             prefix, _, ident = entity.partition(":")
@@ -457,7 +467,7 @@ class Merge:
             elif prefix == "vuln" and not ident.startswith("KISA-"):
                 here = [name for name in ("cvelist", "nvd") if f"{name}:{ident}" in self.states]
                 if not here and ident not in own:
-                    yield entity, "dangling_id", "", {"id": ident}
+                    yield entity, "dangling_id", "", {"id": ident} | ({"record_ids": sorted(set(named[ident]))} if ident in named else {})
                 elif len(here) == 1:
                     yield entity, "source_lag", "", {"present_in": here, "missing_in": sorted({"cvelist", "nvd"} - set(here))}
 
@@ -858,6 +868,7 @@ def again(root, path):
     snapshot = {key: value for key, value in json.loads(Path(path).read_text(encoding="utf-8")).items() if key in SNAPSHOT}
     need(snapshot["builder"]["environment"] == environment(), f"빌드 환경이 다름: {environment()}")
     need(snapshot["builder"]["files"] == file_hashes(root, CODE), "빌더 코드가 그 빌드와 다름")
+    need_committed(root)
     with tempfile.TemporaryDirectory() as folder:
         report = Report([])
         result = compute(root, snapshot, Path(folder), Path(folder), report, backwards=True)

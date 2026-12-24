@@ -437,6 +437,14 @@ class KisaTest(unittest.TestCase):
         record = self.kisa(table(["제품", "해결 버전"], ["B", inner]))
         self.assertEqual((self.row(record), record.lints), ([("A", "r2/c2", "1.0", "K6")], []))
 
+    def test_version_column_without_a_role(self):
+        """영향인지 해결인지 적히지 않은 버전 열은 읽지 않지만, 있다는 것은 남긴다."""
+        for heads, marked in ((["제품", "제품버전"], True), (["구분", "버전"], True), (["제품", "해결 버전", "제품버전"], False), (["제품", "비고"], False)):
+            record = self.kisa(table(heads, ["A", "1.0", "2.0"][:len(heads)]))
+            self.assertEqual([lint[5]["rule"] for lint in record.lints], ["KISA-VERSION-HEAD"] * marked)
+            if marked:
+                self.assertIn(f"원문 확인: {heads[1]}", record.lints[0][5]["message"])
+
     def test_no_cve(self):
         record = self.kisa("<p>본문</p>")
         self.assertEqual(pick(record, "describes", "object"), ["vuln:KISA-B0000133-1"])

@@ -217,7 +217,8 @@ def summarize(claims, issues, target, *, evaluate=True):
         reasons = sorted({verdict.reason or ("수정 버전 없음(미해결 또는 검토 중)" if who == "debian" else "이 버전의 상태를 알 수 없음")
                           for _, verdict in found if verdict.result in ("not_evaluable", "unknown")})
         judged.append({"asserter": who, "record_id": record, "result": result, "mixed": sorted({v.result for _, v in found}) if mixed else None,
-                       "conditional": any(v.conditional for _, v in found), "reasons": reasons, "claims": [claim for claim, _ in found]})
+                       "conditional": any(v.conditional for _, v in found), "reasons": reasons, "claims": [claim for claim, _ in found],
+                       "if_met": [claim for claim, verdict in found if verdict.conditional]})
     results = {unit["result"] for unit in judged}
     withdrawn = [claim for claim in statements if claim["state"] in GONE and claim["object"] == target.product]
     distro = [unit for unit in judged if unit["asserter"] in ("debian", "alpine")]
@@ -312,7 +313,7 @@ def by_package(build, text):
         advisories = {claim["subject"] for unit in summary["units"] if unit["result"] == "affected" for claim in unit["claims"]
                       if claim["subject"].startswith("adv:")}
         for unit in summary["units"]:
-            unit["conditions"] = [x for claim in unit["claims"] for x in (
+            unit["conditions"] = [x for claim in unit.pop("if_met") for x in (
                 build.condition(claim), {"platforms": claim["value"].get("platforms")}) if x and any(x.values())]
         out["vulnerabilities"].append({"id": ident, **summary, "issues": issues,
             "gone": [claim for claim in claims if claim["predicate"] == "withdrawn" and claim["via"] == "self"],
@@ -332,24 +333,30 @@ def by_name(build, text):
     if len(exact) == 1:
         row = exact[0]
         if "entity_id" in row:
-            product = row["entity_id"]
-            claims = {ident: [claim for claim in build.claims(BY_ID, id=ident) if claim["object"] == product or claim["predicate"] == "hasNotice"]
-                      for ident in subjects_of(build, product)}
+            product, claims, about = row["entity_id"], {}, {}
+            for ident in subjects_of(build, product):
+                rows = build.claims(BY_ID, id=ident)
+                claims[ident], about[ident] = [claim for claim in rows if claim["object"] == product or claim["predicate"] == "hasNotice"], notices(rows)
         else:
-            claims = defaultdict(list)
+            claims, about = defaultdict(list), {}
             for claim in build.claims(NAMED_CLAIMS, name=row["name"], vendor=row["vendor"]):
                 product = claim["value"].get("product") or {}
                 if claim["predicate"] == "hasNotice" or (versions.name_key(product.get("name") or ""), versions.name_key(
                         product.get("vendor") or "")) == (row["name"], row["vendor"]):
                     claims[claim["subject"].partition(":")[2]].append(claim)
-        out |= {"exact": row, "subjects": [{"id": ident, "claims": found, "issues": build.issues(ident)} for ident, found in sorted(claims.items())]}
+        out |= {"exact": row, "subjects": [{"id": ident, "claims": found, "issues": build.issues(ident),
+             "notices": about.get(ident) or notices([claim | {"via": "self"} for claim in found])} for ident, found in sorted(claims.items())]}
     return out
 
 
 def notices(claims):
-    """관련 KISA 공지: {공지 번호: {title, posted, url, …, via, state, fixed}}. fixed는 공지가 어느 CVE의 것인지 적지 않은 해결 칸의 수다."""
-    fixed = Counter(claim["subject"] for claim in claims if claim["predicate"] == "fixed_in")
-    return {claim["subject"][4:]: claim["value"] | {"via": claim["via"], "state": claim["state"], "fixed": fixed[claim["subject"]]}
+    """관련 KISA 공지: {공지 번호: {title, posted, url, …, via, state, affected, fixed}}.
+
+    affected와 fixed는 공지가 어느 CVE의 것인지 적지 않은 영향 칸과 해결 칸의 수다.
+    """
+    cells = Counter((claim["subject"], claim["predicate"]) for claim in claims)
+    return {claim["subject"][4:]: claim["value"] | {"via": claim["via"], "state": claim["state"], "affected": cells[claim["subject"], "product_status"],
+                                                    "fixed": cells[claim["subject"], "fixed_in"]}
             for claim in claims if claim["predicate"] == "hasNotice"}
 
 
@@ -407,9 +414,9 @@ def interval_text(x):
 
 def range_text(value):
     shown = [interval_text(x) for x in value["intervals"] if x["parseStatus"] != "skipped_git"]
-    commits = Counter(x["status"] for x in value["intervals"] if x["parseStatus"] == "skipped_git")
+    commits = Counter((x["status"], "(중간에 상태가 바뀜)" * bool(x.get("changes"))) for x in value["intervals"] if x["parseStatus"] == "skipped_git")
     parts = shown[:SHOW] + ([f"… 구간 {len(shown) - SHOW}개 줄임"] if len(shown) > SHOW else []) + [
-        f"커밋 범위 {n}개 {RESULT[status]}" for status, n in sorted(commits.items())]
+        f"커밋 범위 {n}개 {RESULT[status]}{note}" for (status, note), n in sorted(commits.items())]
     if value["closure"] != "unknown":
         parts.append(f"그 밖은 {RESULT[value['closure']]}" + ("" if value["closureAllowed"] else "(판정에 쓰지 않음)"))
     if value.get("condition") or value.get("platforms"):
@@ -498,7 +505,8 @@ def notice_lines(found):
         extra = [f"첨부 {len(x['attachments'])}개 있음, 원문에서 확인"] if any(a["status"] == "unavailable" for a in x["attachments"]) else []
         extra += [f"이미지 {n}개를 받지 못함, 원문에서 확인"] if (n := sum(image["status"] == "unavailable" for image in x["images"])) else []
         if x["via"] == "mentions":
-            extra += ["KISA 공지에서 언급"] + [f"어느 CVE의 것인지 적히지 않은 해결 버전 {x['fixed']}건은 공지 번호로 조회"] * bool(x["fixed"])
+            cells = "·".join(f"{word} 버전 {x[key]}건" for word, key in (("영향", "affected"), ("해결", "fixed")) if x[key])
+            extra += ["KISA 공지에서 언급"] + [f"어느 CVE의 것인지 적히지 않은 {cells}은 공지 번호로 조회"] * bool(cells)
         extra += [GONE[x["state"]]] if x["state"] in GONE else []
         yield f"{x['posted']} {ident} {x['title']} {x['url']}" + (f" [{', '.join(extra)}]" if extra else "")
 
@@ -549,9 +557,9 @@ def show_id(build, found):
     lines = [line for n, line in status.items() if n not in gone]
     yield from section(f"제품별 상태 {len(lines)}건", cut(lines))
     if own.startswith("vuln:") and not lines:
-        yield "  제품의 상태를 적은 출처 없음(영향 없음이라는 뜻이 아님)"
+        yield "  철회되지 않은 자료에서 이 취약점의 제품 상태를 찾지 못함(영향 없음이라는 뜻이 아님)"
     yield from section("해결 버전", cut(line for n, line in fixed.items() if n not in gone)
-                       or (["해결 버전을 적은 출처 없음"] if lines and not kisa and not any(x["fixed"] for x in about.values()) else []))
+                       or (["해결 버전을 적은 출처 없음"] if lines and not kisa and not fixed and not any(x["fixed"] for x in about.values()) else []))
     yield from section("KISA 제안 버전", list(dict.fromkeys(kisa)))
     yield from section("철회되거나 삭제된 레코드가 적은 제품과 해결 버전", cut(line for n, line in (status | fixed).items() if n in gone))
     yield from section("유지 관리 등 알림", cut(f"{claim['value']['type']} {product_label(claim)} — {who(claim['asserter'])}{mark(claim)}" for claim in pick["informational"]))
@@ -594,7 +602,7 @@ def vulnerability_lines(x, found):
     elif x["result"] == "unknown":
         head = "알 수 없음: " + (x["only_if"] or x.get("hidden") or "; ".join(reasons_of(x)))
     elif x["no_claims"]:
-        head = ("철회된 주장만 있음" if x["withdrawn"] else "이 제품에 대한 주장 없음" if not x["informational"] else
+        head = ("판정하지 못함" if x["strange"] else "철회된 주장만 있음" if x["withdrawn"] else "이 제품에 대한 주장 없음" if not x["informational"] else
                 "알림만 있음" if any(claim["state"] == "active" for claim in x["informational"]) else "철회된 알림만 있음")
     else:
         head = x.get("hidden") or "판정하지 않음"
@@ -636,7 +644,7 @@ def vulnerability_lines(x, found):
 
 def show_name(build, found):
     yield f"{found['input']} — 이름으로 찾음" + (
-        "(번호의 형식이 아님)" if re.match(r"(CVE|GHSA|GO|RUSTSEC|DSA|KISA|CWE|CAPEC)-", found["input"].strip(), re.IGNORECASE) else "")
+        "(번호의 형식이 아님)" if re.match(r"(GHSA|KISA|(CVE|GO|RUSTSEC|DSA|CWE|CAPEC)(?=-\d))-", found["input"].strip(), re.IGNORECASE) else "")
     if not found["found"]:
         yield "  이 자료에 없음(영향 없음이라는 뜻이 아님)"
         return
@@ -651,10 +659,9 @@ def show_name(build, found):
             fixed_text(claim) if claim["predicate"] == "fixed_in" else f"{product_label(claim)}: "
             + (range_text(claim["value"]) if claim["predicate"] == "product_status" else claim["value"]["type"]) + f" — {who(claim['asserter'])}{mark(claim)}"
             for claim in sorted(rows, key=rank)))
-        about = notices([{"via": "self"} | claim for claim in subject["claims"]])
-        yield from (f"    공지 {line}" for line in notice_lines(about))
-        if about and versioned.isdisjoint(claim["record_id"] for claim in subject["claims"]):
-            yield "    표에 제품 이름만 있고 버전 칸이 없음"
+        yield from (f"    공지 {line}" for line in notice_lines(subject["notices"]))
+        if subject["notices"] and versioned.isdisjoint(claim["record_id"] for claim in subject["claims"]):
+            yield "    이 이름에 영향·해결 버전으로 읽은 칸이 없음(영향 없음이라는 뜻이 아님), 원문에서 확인"
         yield from (f"    이슈: {line}" for line in issue_lines(subject["issues"], subject["id"]))
 
 

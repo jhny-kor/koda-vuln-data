@@ -995,11 +995,12 @@ def kisa_table(record, number, rows):
     roles = [ROLES.get(head) for head in heads]
     if roles.count("CVE") > 1:                          # CVE 열이 따로 있으면 "취약점" 열은 설명이다
         roles = [None if head == "취약점" else role for head, role in zip(heads, roles)]
+    where, versions = f"content_html/table[{number}]", "영향" in roles or "해결" in roles
+    if not versions and (unread := [head[:40] for head in heads if "버전" in head]):
+        record.lint("KISA-VERSION-HEAD", f"영향 버전인지 해결 버전인지 알 수 없는 칸이 있음, 원문 확인: {', '.join(unread)}", where)
     if not any(roles):
         record.excluded.update(f"역할 없는 표의 머리글 {head[:40]}" for head in heads if "버전" in head or "CVE" in head)
         return False, 0, 0
-    where = f"content_html/table[{number}]"
-    versions = "영향" in roles or "해결" in roles
     if problem := table_problem(rows, grid, clash, roles):
         record.lint("KISA-TABLE", problem, where)
         return versions, 0, 0
@@ -1064,10 +1065,13 @@ def kisa(record, raw, post, view):
     files = [{"name": item["name"], "status": "unavailable"} for item in post.get("attachments", [])]
     record.claim("hasNotice", None, {"title": post["title"], "posted": post["date"], "board": board, "url": url, "attachments": files,
                                      "images": images}, "kisa", at)
-    failed = post.get("bodyError") or (None if got else {"since": None, "reason": "본문을 받은 적이 없음"})
+    failed = [post["bodyError"]["reason"]] if "bodyError" in post else []
+    failed += ["보관한 본문이 손상되어 없음"] if post.get("lost") else []
+    if not got and not failed:
+        failed = ["본문을 받은 적이 없음"]
     for rule, message in (("kisa-missing", post["state"] == "missing" and "KISA 목록에서 빠져 확인 중인 공지"),
                           ("kisa-unlisted", post["state"] == "unlisted" and "KISA 목록에는 없고 원문은 열리는 공지"),
-                          ("kisa-body-failed", failed and f"본문을 받지 못함: {failed['reason']}" + " (이전에 받은 본문을 씀)" * bool(got))):
+                          ("kisa-body-failed", failed and f"본문을 읽지 못함: {', '.join(failed)}" + " (이전에 받은 본문을 씀)" * bool(got))):
         if message:
             record.issue("lint", "hasNotice", [at], {"rule": rule, "message": message, "locator": [at], "record_id": record.id})
     for item in post.get("attachments", []):
@@ -1256,13 +1260,14 @@ def read_kisa(out, inputs):
     views = {board["id"]: source["view"].replace("{menuNo}", board["menuNo"]) for board in source["boards"]}
     for key, post in sorted(posts.items()):
         out.count["입력 kisa"] += 1
+        lost = bool(post["originals"]) and "lost" in post["originals"][-1]
         original = next((x for x in reversed(post["originals"]) if "lost" not in x), None)
         collect.need(original or post["state"] != "present" or post.get("bodyError"), f"KISA {key}: 보관한 원본이 없음")
         file, path = (original, f"{key}.html") if original else (index, index["name"])      # 본문이 없으면 목록의 제목과 게시일만 쓴다
         source_file(out, file["sha256"], "kisa", path, file["size"])
         total = out.add("kisa", key, file["sha256"], ["content_html"] if original else [f"/posts/{key.replace('/', '~1')}"],
                         inputs.read(original["sha256"]) if original else b"", kisa,
-                        post | {"originals": [original] * bool(original)}, views[key.partition("/")[0]])
+                        post | {"originals": [original] * bool(original), "lost": lost} | ({"contentHash": None} if lost else {}), views[key.partition("/")[0]])
         collect.need(total is not None, f"KISA {key}: 공지를 읽지 못함")    # 공지는 격리하지 않고 빌드를 멈춘다
         out.row("notice", post["date"], key, total["tables"], total["cells"], total["read"])
 

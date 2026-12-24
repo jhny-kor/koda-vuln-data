@@ -133,7 +133,8 @@ NOTICES = {
     "B0000302/3": ("본문에만 있는 번호", notice(["x"], body="<p>cve-2026-13149</p>"), []),
     # 언급한 CVE의 것인지 알 수 없는 해결 버전. 제품 칸이 없고 옆 칸만 다르다
     "B0000302/4": ("어느 번호의 것인지 모르는 버전", notice(["구분", "해결 버전"], ["서버", "3.1"], ["단말", "3.1"], body="<p>CVE-2026-13149</p>"), []),
-    "B0000302/5": ("이름만 있는 표", notice(["제품"], ["이름만 있는 제품"]), [])}
+    "B0000302/5": ("이름만 있는 표", notice(["제품"], ["이름만 있는 제품"]), []),
+    "B0000302/6": ("영향 버전만 적은 공지", notice(["제품", "영향 버전"], ["언급 제품", "7.0 이하"], body="<p>CVE-2026-1002</p>"), [])}
 
 
 # ── 저장소 ────────────────────────────────────────────
@@ -297,7 +298,8 @@ class BuildTest(Base):
         scores = self.issues("conflict_severity")
         self.assertEqual(sorted(json.dumps(d["values"]) for _, d in scores), [f'{{"cna:{ORG}": ["10.0"], "nist-nvd": ["9.7"]}}', '{"nist-nvd": ["9.7"]}'])
         self.assertEqual([d["recomputed"] for _, d in scores if "recomputed" in d], ["9.8"])
-        self.assertEqual([s for s, _ in self.issues("dangling_id")], ["cwe:CWE-9999", "vuln:CVE-2017-16087"])
+        self.assertEqual([(s, detail.get("record_ids")) for s, detail in self.issues("dangling_id")],
+                         [("cwe:CWE-9999", None), ("vuln:CVE-2017-16087", ["ghsa:GHSA-4444-4444-4444"])])
         self.assertEqual([d["name"] for _, d in self.issues("attachment_unavailable")], ["a.pdf"])
 
     def test_kisa_names_are_linked_only_when_one_fits(self):
@@ -306,7 +308,7 @@ class BuildTest(Base):
         self.assertEqual([(s, o) for s, o, _, _ in rows], [
             ("adv:KISA-B0000133-2", None), ("adv:KISA-B0000302-4", None), ("adv:KISA-B0000302-4", None), ("vuln:CVE-2021-44228", "cpe:2.3:a:apache:log4j"), ("vuln:CVE-2026-2002", None)])  # a:v:p와 o:v:p 둘 다 맞음
         self.assertTrue(rows[3][2].endswith("+KISA-PRODUCT"))
-        self.assertEqual(self.report["KISA 이름을 CPE에 이은 결과", "kisa"]["observed"], {"CVE 칸이 없음": 2, "맞는 제품이 여럿": 2, "이음": 2})
+        self.assertEqual(self.report["KISA 이름을 CPE에 이은 결과", "kisa"]["observed"], {"CVE 칸이 없음": 3, "맞는 제품이 여럿": 2, "이음": 2})
         self.assertIn(("apache log4j", "cpe:2.3:a:apache:log4j"), self.rows("SELECT key, id FROM name_index JOIN entity ON n = entity"))
 
     def test_order_is_the_documented_one(self):
@@ -424,6 +426,9 @@ class RefusalTest(unittest.TestCase):
             self.assertRaisesRegex(collect.Fail, text, kb.rebuild, self.mini.root, folder)
         path.write_text(json.dumps(manifest))
         self.assertRaisesRegex(collect.Fail, "이미 있는 빌드", self.mini.build)
+        (self.mini.root / "curation").mkdir()               # 커밋하지 않은 새 파일은 해시가 달라지기 전에 알아챈다
+        (self.mini.root / "curation/alias-deny.json").write_text("[]")
+        self.assertRaisesRegex(collect.Fail, "커밋하지 않은", kb.rebuild, self.mini.root, folder)
 
     def test_rebuild_needs_the_files_of_the_build(self):
         folder = self.mini.build()
@@ -458,10 +463,29 @@ class RefusalTest(unittest.TestCase):
         with self.assertRaisesRegex(collect.Fail, "보관한 원본이 없음"):
             self.mini.build(NOW + timedelta(minutes=9))
 
+    def test_lost_original_is_not_called_never_received(self):
+        lost = {"sha256": "1" * 64, "size": 1, "lost": "2026-12-23T00:00:00+00:00"}
+        key, (title, body, _) = "B0000302/3", NOTICES["B0000302/3"]
+        for n, (change, text) in enumerate((({"state": "deleted", "deletedAt": lost["lost"], "originals": [lost]}, "본문을 읽지 못함: 보관한 본문이 손상되어 없음"),
+                                            ({"originals": [self.mini.put(body.encode()), lost]},
+                                             "본문을 읽지 못함: 보관한 본문이 손상되어 없음 (이전에 받은 본문을 씀)"))):
+            self.mini.kisa(**{key.replace("/", "_"): change})
+            with contextlib.closing(sqlite3.connect(self.mini.build(NOW + timedelta(minutes=n + 1)) / "knowledge.db")) as db:
+                marks = db.execute("SELECT detail ->> 'message' FROM issue JOIN entity e ON e.n = subject WHERE e.id = 'adv:KISA-B0000302-3'").fetchall()
+                self.assertEqual(marks, [(text,)])
+                self.assertEqual(db.execute("SELECT content_hash FROM record WHERE id = 'kisa:B0000302/3'").fetchone(),
+                                 (kb.normalize.digest([title, "2026-01-02"]),))        # 없는 본문의 해시를 적지 않는다
+        self.mini.kisa(B0000302_3={"originals": [lost]})
+        self.assertRaisesRegex(collect.Fail, "보관한 원본이 없음", self.mini.build)
+
     def test_deny_list_is_checked(self):
         (self.mini.root / "curation").mkdir()
         path = self.mini.root / "curation/alias-deny.json"
         good = {"ids": ["GHSA-2222-2222-2222", "CVE-2026-13149"], "reason": "x", "url": "https://example.com", "by": "x", "date": "2026-12-24"}
+        for text in ("null", "{}", "5"):
+            path.write_text(text)
+            self.mini.commit()
+            self.assertRefused("alias-deny.json이 목록이 아님")
         for item, text in ((good | {"url": ""}, "alias-deny.json 항목이 틀림"), (good | {"ids": ["CVE-2026-13149"]}, "alias-deny.json 항목이 틀림"),
                            (good | {"ids": ["GHSA-2222-2222-2222", "CVE-2026-13148"]}, "쓰이지 않거나")):       # 번호를 잘못 적음
             path.write_text(json.dumps([item]))
