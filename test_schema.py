@@ -44,7 +44,7 @@ class SpecQueries(unittest.TestCase):
         self.claim(CVE, "fixed_in", GHSA, {"version": "1.2"}, "github", "ghsa:GHSA-2222-2222-2222")
         self.claim(CVE, "product_status", "cpe:2.3:a:v:a", {"condition": {"ref": "/configurations/0"}}, "nist-nvd", "nvd:CVE-2024-0001")
         db.execute("INSERT INTO condition SELECT n, '/configurations/0', '{\"operator\":\"AND\"}' FROM record WHERE source_id = 'nvd'")
-        db.execute("INSERT INTO unlinked_product SELECT '제품 가', '공급자', n FROM record WHERE source_id = 'kisa'")
+        db.execute("INSERT INTO named_product SELECT '제품 가', '공급자', n FROM record WHERE source_id = 'kisa'")
         db.execute("INSERT INTO name_index SELECT 'a', n FROM entity WHERE kind = 'product'")
         db.execute("INSERT INTO name_fts SELECT 'log4j', n FROM entity WHERE id = ?", (GHSA,))
         for kind, subject in (("lint", NOTICE), ("quarantined", CVE)):
@@ -106,7 +106,7 @@ class SpecQueries(unittest.TestCase):
                           "INSERT INTO condition VALUES (99, '/a', '{}')", "INSERT INTO condition VALUES (1, '/a', '{')",
                           "INSERT INTO issue VALUES (99, 'lint', 99, '', '{}')", "INSERT INTO issue VALUES (99, 'lint', 1, '', '{')",
                           "INSERT INTO identifier VALUES ('X', 99)", "INSERT INTO identifier VALUES ('CVE-2024-0001', 1)",
-                          "INSERT INTO name_index VALUES ('x', 99)", "INSERT INTO unlinked_product VALUES ('x', '', 99)",
+                          "INSERT INTO name_index VALUES ('x', 99)", "INSERT INTO named_product VALUES ('x', '', 99)",
                           "INSERT INTO alias_assertion VALUES ('a', 'b', 'alias', 99)",
                           "INSERT INTO entity SELECT 99, id, kind, granularity, label FROM entity WHERE n = 1",
                           "INSERT INTO record SELECT 99, id, source_id, file, locator, content_hash, state, NULL, NULL, NULL FROM record WHERE n = 1",

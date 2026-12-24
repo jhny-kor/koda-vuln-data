@@ -105,7 +105,8 @@ CREATE TABLE issue (
 );
 CREATE INDEX issue_subject ON issue(subject, kind);
 
-CREATE TABLE unlinked_product (
+-- 원문에 식별자 없이 이름으로만 적힌 제품. 다른 규칙으로 이어진 뒤에도 남긴다
+CREATE TABLE named_product (
   name_key TEXT NOT NULL,
   vendor_key TEXT NOT NULL,  -- 공급자 이름이 없으면 ''
   record INTEGER NOT NULL REFERENCES record,
