@@ -187,6 +187,12 @@ def product_names(product):
     return {name, f"{namespace}/{name}" if namespace else name}
 
 
+def spoken_names(ident):
+    """CPE의 제품을 이름으로 적을 때의 표기: 제품, 공급자와 제품. 레코드 수를 세고 공지를 찾는 데만 쓰고 제품을 잇는 데 쓰지 않는다."""
+    vendor, product = (re.sub(r"\\(.)", r"\1", part).replace("_", " ") for part in re.split(r"(?<!\\):", ident)[3:5]) if ident.startswith("cpe:") else ("", "")
+    return {product, f"{vendor} {product}"} if product else set()
+
+
 def component_names(target):
     names = product_names(target.product)
     if target.type == "golang":
@@ -309,12 +315,8 @@ def subjects_of(build, product):
 def by_package(build, text):
     target = versions.component(text)
     evaluate = bool(target.version) and build.same_comparator
-    names = {versions.name_key(name) for name in product_names(target.product)}
-    count = build.run("SELECT count(DISTINCT record) AS n FROM named_product WHERE name_key IN (SELECT value FROM json_each(:names))",
-                      names=json.dumps(sorted(names)))[0]["n"]
-    lost = build.run("SELECT count(*) AS n FROM record WHERE state = 'quarantined'")[0]["n"]
-    out = {"product": target.product, "version": target.version, "note": target.note, "evaluated": evaluate, "same_name_records": count,
-           "quarantined_records": lost, "vulnerabilities": []}
+    out = {"product": target.product, "version": target.version, "note": target.note, "evaluated": evaluate,
+           **left_out(build, product_names(target.product)), "vulnerabilities": []}
     for ident in subjects_of(build, target.product):
         claims, issues = build.claims(BY_ID, id=ident), build.issues(ident)
         summary = summarize(claims, issues, target, evaluate=evaluate)
@@ -345,16 +347,16 @@ def by_name(build, text):
         exact = table                                   # 대응표는 이름만 적힌 진술까지 이미 이었다
     else:
         exact += [row for row in named if row["name"] == key]
-    # CVE도 제품 표도 없는 공지는 제목으로만 찾을 수 있다. 제목에서 제품을 정하지는 않는다(설계서 8.7절 7번)
-    written = [claim | {"via": "self"} for claim in build.claims(NOTICES, key=key)
-               if claim.pop("in_table") or key.replace(" ", "") in versions.name_key(claim["value"]["title"]).replace(" ", "")]
-    about = {ident: {k: v for k, v in x.items() if k not in ("affected", "fixed")} for ident, x in notices(written).items()}   # 칸은 읽지 않아 세지 않는다
+    about = written([claim for claim in build.claims(NOTICES, key=key)
+                     if claim.pop("in_table") or key.replace(" ", "") in versions.name_key(claim["value"]["title"]).replace(" ", "")])
     out = {"key": key, "found": bool(linked or named or about), "linked": linked, "named": named, "notices": about, "subjects": None}
     if len(exact) == 1:
         row = exact[0]
         out["exact"] = row
         if "entity_id" in row:
             out |= about_product(build, row["entity_id"])
+            if "product" in out:
+                out["notices"] = dict(sorted((about | naming(build, out["product"]["names"])).items()))
         else:
             claims = defaultdict(list)
             for claim in build.claims(NAMED_CLAIMS, name=row["name"], vendor=row["vendor"]):
@@ -367,15 +369,38 @@ def by_name(build, text):
     return out
 
 
+def written(claims):
+    """제목이나 제품 표의 글자로 찾은 KISA 공지. CVE도 제품 표도 없는 공지는 제목으로만 찾을 수 있다. 제목에서 제품을 정하지는 않는다(설계서 8.7절 7번)."""
+    return {ident: {k: v for k, v in x.items() if k not in ("affected", "fixed")}                      # 칸은 읽지 않아 세지 않는다
+            for ident, x in notices([claim | {"via": "self"} for claim in claims]).items()}
+
+
+def naming(build, names):
+    """제목이나 제품 표에 이 이름들 가운데 하나가 낱말로 있는 KISA 공지."""
+    has = versions.name_finder(names)
+    tables = {row["id"] for row in build.run("SELECT r.id, p.name_key FROM named_product p JOIN record r ON r.n = p.record WHERE r.id GLOB 'kisa:*'")
+              if has(row["name_key"])}
+    return written([claim for claim in build.claims(NOTICES, key="")
+                    if claim.pop("in_table") and claim["record_id"] in tables or has(versions.name_key(claim["value"]["title"]))])
+
+
+def left_out(build, names):
+    """제품 ID로 찾을 때 나오지 않는 레코드의 수: 이름만 같은 것과 격리된 것(명세서 9.3절)."""
+    count, = build.run("SELECT count(DISTINCT record) AS n FROM named_product WHERE name_key IN (SELECT value FROM json_each(:names))",
+                       names=json.dumps(sorted(map(versions.name_key, names))))
+    lost, = build.run("SELECT count(*) AS n FROM record WHERE state = 'quarantined'")
+    return {"same_name_records": count["n"], "quarantined_records": lost["n"]}
+
+
 def by_product(build, text):
     """제품 ID로. 대응표에 든 CPE는 대응표의 제품으로 찾는다. CPE 이름 전체를 넣으면 제품까지만 쓴다."""
     ident, rest = PRODUCT_FORMS.fullmatch(text).groups()
     rows = build.run("SELECT e.id FROM identifier i JOIN entity e ON e.n = i.entity WHERE i.value = :id AND e.kind = 'product' "
                      "UNION ALL SELECT id FROM entity WHERE id = :id AND kind = 'product'", id=ident)
-    out = {"product_id": ident, "version_ignored": bool(rest), "found": False, "subjects": None}
-    if rows:
-        out |= about_product(build, rows[0]["id"])
-    return out | {"found": bool(out["subjects"])}
+    out = {"product_id": ident, "version_ignored": bool(rest), "subjects": None} | (about_product(build, rows[0]["id"]) if rows else {})
+    names = out["product"]["names"] if "product" in out else spoken_names(ident)
+    out |= {"notices": naming(build, names)} | left_out(build, () if "product" in out else names)       # 대응표는 이름만 적힌 진술까지 이미 이었다
+    return out | {"found": bool(out["subjects"] or out["notices"])}
 
 
 def about_product(build, product):
@@ -392,9 +417,10 @@ def about_product(build, product):
 
 
 def table_product(build, product):
-    """대응표 항목의 이름, 사람이 검토했는지, 같은 제품으로 본 CPE."""
+    """대응표 항목의 이름, 사람이 검토했는지, 원문의 표기들, 같은 제품으로 본 CPE."""
     entry, = build.claims("SELECT c.* FROM claim_row c WHERE subject = :id AND predicate = 'catalogEntry'", id=product)
     return {"id": product, "name": entry["value"]["name"], "reviewed": entry["value"]["status"] == "reviewed", "record_id": entry["record_id"],
+            "names": [row["key"] for row in build.run("SELECT key FROM name_index x JOIN entity e ON e.n = x.entity WHERE e.id = :id ORDER BY key", id=product)],
             "ids": [row["value"] for row in build.run("SELECT value FROM identifier i JOIN entity e ON e.n = i.entity WHERE e.id = :id ORDER BY value", id=product)]}
 
 
@@ -498,10 +524,10 @@ def cut(lines, limit=SHOW):
     return lines if len(lines) <= limit else [*lines[:limit], f"… {len(lines) - limit}건 줄임(--json으로 모두 보기)"]
 
 
-def cut_but_kisa(pairs):
+def cut_but_kisa(pairs, limit=SHOW):
     """[(주장, 줄)]. KISA가 적은 줄은 줄이지 않고 뒤에 모은다."""
     pairs = list(pairs)
-    return [*cut(line for claim, line in pairs if claim["asserter"] != "kisa"),
+    return [*cut((line for claim, line in pairs if claim["asserter"] != "kisa"), limit),
             *dict.fromkeys(line for claim, line in pairs if claim["asserter"] == "kisa")]
 
 
@@ -617,9 +643,10 @@ def show_id(build, found):
     if own.startswith("vuln:") and not lines:
         yield "  철회되지 않은 자료에서 이 취약점의 제품 상태를 찾지 못함(영향 없음이라는 뜻이 아님)"
     yield from section("해결 버전", cut(line for n, line in fixed.items() if n not in gone)
-                       or (["해결 버전을 적은 출처 없음"] if lines and not kisa and not fixed and not any(x["fixed"] for x in about.values()) else []))
+                       or (["해결 버전으로 읽은 값이 없음, KISA 공지 원문에서 확인" if about else "해결 버전을 적은 출처 없음"] if lines and not kisa and not fixed and not any(x["fixed"] for x in about.values()) else []))
     yield from section("KISA 제안 버전", list(dict.fromkeys(kisa)))
-    yield from section("철회되거나 삭제된 레코드가 적은 제품과 해결 버전", cut(line for n, line in (status | fixed).items() if n in gone))
+    yield from section("철회되거나 삭제된 레코드가 적은 제품과 해결 버전", cut_but_kisa(
+        (stated.get(n, {"asserter": None}), line) for n, line in (status | fixed).items() if n in gone))
     yield from section("유지 관리 등 알림", cut(f"{claim['value']['type']} {product_label(claim)} — {who(claim['asserter'])}{mark(claim)}" for claim in pick["informational"]))
     help_tags = {"patch", "vendor-advisory", "mitigation", "fix"}
     for title, wanted in (("링크", help_tags), ("공격 코드·정보로 표시된 링크", {"exploit"})):      # 둘 다인 링크는 양쪽에 나온다
@@ -644,11 +671,15 @@ def show_package(build, found):
         yield "  " + ("버전이 없어 판정하지 않고 원문 범위만 표시" if not found["version"] else "비교기가 빌드와 달라 판정하지 않고 원문 범위만 표시")
     if not found["found"]:
         yield "  이 제품에 대한 주장 없음(영향 없음이라는 뜻이 아님)"
-    if found["quarantined_records"]:
-        yield f"  해석 격리된 레코드 {found['quarantined_records']}건은 제품을 알 수 없어 여기에 없음"
+    yield from left_out_lines(found)
     yield f"  이름만 같은 제품이 나오는 레코드 {found['same_name_records']}건"
     for x in found["vulnerabilities"]:
         yield from vulnerability_lines(x, found)
+
+
+def left_out_lines(found):
+    if found["quarantined_records"]:
+        yield f"  해석 격리된 레코드 {found['quarantined_records']}건은 제품을 알 수 없어 여기에 없음"
 
 
 def vulnerability_lines(x, found):
@@ -685,8 +716,8 @@ def vulnerability_lines(x, found):
                 dict.fromkeys(json.dumps(condition, ensure_ascii=False) for condition in unit["conditions"]))
     if not found["evaluated"]:
         yield from (f"      {who(claim['asserter'])}: {range_text(claim['value'])}" for claim in x["used"])
-    yield from (f"      이름이 같은 진술: {line}" for line in cut(
-        (f"{who(claim['asserter'])} {product_label(claim)} {range_text(claim['value'])}" for claim in sorted(x["same_name"], key=rank)), 5))
+    yield from (f"      이름이 같은 진술: {line}" for line in cut_but_kisa(
+        ((claim, f"{who(claim['asserter'])} {product_label(claim)} {range_text(claim['value'])}") for claim in sorted(x["same_name"], key=rank)), 5))
     yield from dict.fromkeys(f"      {GONE.get(claim['state'], '철회됨')}: {who(claim['asserter'])} {claim['record_id']}" for claim in x["gone"] + x["withdrawn"])
     if x["strange"] and x["result"] != "unknown":
         yield f"      {strange_text(x['strange'])}"
@@ -715,17 +746,25 @@ def show_name(build, found):
     yield from section(f"식별자가 있는 제품 {len(linked)}개", cut(f"{row['name']} → {row['entity_id'].removeprefix('purl:')}" for row in linked))
     yield from section(f"이름만 있음 {len(found['named'])}개", cut(
         f"{row['name']}{' / ' + row['vendor'] if row['vendor'] else ''} (레코드 {row['records']}건)" for row in found["named"]))
-    yield from section(f"제목이나 제품 표에 이 글자가 있는 KISA 공지 {len(found['notices'])}건", list(notice_lines(found["notices"])))
+    yield from written_lines(found)
     yield from product_lines(found)
+
+
+def written_lines(found):
+    return section(f"제목이나 제품 표에 {'이 글자가' if 'key' in found and 'product' not in found else '이 제품의 이름이'} 있는 KISA 공지 "
+                   f"{len(found['notices'])}건", list(notice_lines(found["notices"])))
 
 
 def show_product(build, found):
     yield f"{found['input']} — 제품으로 찾음: {found['product_id']}" + (", 버전은 보지 않음" if found["version_ignored"] else "")
     if found["subjects"] is None:
-        yield "  이 자료에 없음(영향 없음이라는 뜻이 아님)"
-        return
+        yield "  이 제품 ID는 이 자료에 없음(영향 없음이라는 뜻이 아님)"
+    yield from left_out_lines(found)
+    if "product" not in found:
+        yield f"  이름만 같은 제품이 나오는 레코드 {found['same_name_records']}건. 아래 취약점에 들어 있지 않을 수 있어 이름으로도 찾아야 함"
+    yield from written_lines(found)
     yield from product_lines(found)
-    if not found["subjects"] and "product" not in found:
+    if found["subjects"] == [] and "product" not in found:
         yield "  이 제품에 대한 주장 없음(영향 없음이라는 뜻이 아님)"
 
 

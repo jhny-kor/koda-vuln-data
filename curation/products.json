@@ -139,7 +139,7 @@
    "evidence": [{"id": "KISA-B0000302-35983", "sha256": "edff443c9f25ebf43371cb398254e7e20aa27912a339b576bb9f3fdf8e623e0f"}, {"id": "KISA-B0000133-66748", "sha256": "6b4413d934aa59b05a4293b3193c5198add50a0295ae8fa9984096f13fd8941f"}, {"id": "KISA-B0000133-71686", "sha256": "4700febe237a9462c0aaa4f9648b66448bfe469b8c5db0e716416dbf61876523"}, {"id": "KISA-B0000133-72210", "sha256": "0968757b1d1ff1318baea52cf89c006e35d68de382e51acee3796af00b0056f0"}],
    "reviewedBy": null,
    "reviewed": null,
-   "note": "KISA-B0000133-72210은 본문에 'INNORIX社의 Agent', 표에는 'Agent'로만 적혀 있어 공지 번호로 잇습니다. 영향 버전이 1.x로 다른 공지의 9.2.18.x와 달라, 검토할 때 같은 제품인지 확인해야 합니다. cpe:2.3:a:innorix:file_transfer_solution은 솔루션 전체의 이름이라 넣지 않고 CVE-2020-7851을 번호로 이었습니다. Innorix WP는 다른 제품으로 보고 넣지 않았습니다."
+   "note": "KISA-B0000133-72210은 본문이 제조사 INNORIX와 제품 Agent를 함께 적지만 표에는 'Agent'로만 적혀 있어 공지 번호로 잇습니다. 영향 버전이 1.x로 다른 공지의 9.2.18.x와 달라, 검토할 때 같은 제품인지 확인해야 합니다. cpe:2.3:a:innorix:file_transfer_solution은 솔루션 전체의 이름이라 넣지 않고 CVE-2020-7851을 번호로 이었습니다. Innorix WP는 다른 제품으로 보고 넣지 않았습니다."
   },
   {
    "id": "secuve-tos",

@@ -207,7 +207,8 @@ class QueryTest(Base):
                              ("UPDATE record SET state = 'withdrawn' WHERE source_id = 'ghsa'; DELETE FROM claim WHERE asserter = 'kisa'", False)):    # 철회된 레코드의 것은 아래에 나온다
             build = self.open(folder=self.copy(change))
             text = "\n".join(kq.show_id(build, kq.by_id(build, "CVE-2026-13149")))
-            self.assertEqual("해결 버전을 적은 출처 없음" in text, said)
+            self.assertEqual("해결 버전으로 읽은 값이 없음, KISA 공지 원문에서 확인" in text, said)
+            self.assertNotIn("적은 출처 없음", text)                          # 공지 본문에는 있을 수 있다
 
     def test_names_in_a_notice_with_versions_elsewhere(self):
         self.assertNotIn("읽은 칸이 없음", self.run_main("V P")[1])       # 그 공지의 버전은 CVE 쪽에 적혀 있다
@@ -322,7 +323,8 @@ class TableQueryTest(Base):
     def test_one_name_gathers_every_source(self):
         for text in ("로그포제이", "log4j", "Apache Log4j"):         # 대응표의 이름, CPE의 이름, KISA의 이름
             found = kq.find(self.build, text)
-            self.assertEqual(found["product"], {"id": "product:log4j", "name": "로그포제이", "reviewed": True, "record_id": "curation:log4j", "ids": ["cpe:2.3:a:apache:log4j"]})
+            self.assertEqual(found["product"], {"id": "product:log4j", "name": "로그포제이", "reviewed": True, "record_id": "curation:log4j",
+                                            "names": ["apache log4j", "apache log4j2", "log4j", "로그포제이"], "ids": ["cpe:2.3:a:apache:log4j"]})
             self.assertEqual([(x["id"], {claim["asserter"][:4] for claim in x["claims"]}) for x in found["subjects"]], [("CVE-2021-44228", {"nist", "cna:", "kisa"})])
         text = self.show("log4j")
         self.assertIn("대응표에 있는 제품 1개\n    product:log4j ← ", text)
@@ -342,16 +344,24 @@ class TableQueryTest(Base):
         for product in ("product:log4j", "cpe:2.3:a:apache:log4j"):                             # 어느 쪽으로 찾아도 같은 취약점
             self.assertEqual(kq.subjects_of(self.build, product), ["CVE-2021-44228"])
             text = "\n".join(kq.show_product(self.build, kq.find(self.build, product)))
-            self.assertIn(f"{product} — 제품으로 찾음: {product}\n  로그포제이(product:log4j)의 자료: KODA 대응표로 모음, 사람이 검토함", text)
+            self.assertIn(f"{product} — 제품으로 찾음: {product}\n", text)
+            self.assertIn("  로그포제이(product:log4j)의 자료: KODA 대응표로 모음, 사람이 검토함", text)
+            self.assertNotIn("이름만 같은 제품", text)                                          # 대응표가 이름만 적힌 진술까지 이었다
             self.assertIn("2.15.0 미만", text)
         found = kq.find(self.build, "cpe:2.3:a:v:p:1.0\\:x:*:*:*:*:*:*:*")                      # 대응표에 없는 제품, CPE 이름 전체
         self.assertEqual((found["product_id"], found["version_ignored"], "product" in found, [x["id"] for x in found["subjects"]]),
                          ("cpe:2.3:a:v:p", True, False, ["CVE-2026-2002"]))
-        self.assertIn("버전은 보지 않음", next(kq.show_product(self.build, found)))
-        for missing in ("product:none", "cpe:2.3:a:none:none"):
+        lines = list(kq.show_product(self.build, found))
+        self.assertIn("버전은 보지 않음", lines[0])
+        self.assertEqual((found["same_name_records"], list(found["notices"])), (3, ["KISA-B0000133-1"]))       # 이름을 "p"나 "V P"로 적은 레코드
+        self.assertIn("  이름만 같은 제품이 나오는 레코드 3건. 아래 취약점에 들어 있지 않을 수 있어 이름으로도 찾아야 함", lines)
+        self.assertTrue(any("KISA-B0000133-1 Apache 제품 보안 업데이트" in line for line in lines))
+        for missing in ("product:none", "cpe:2.3:a:none:none", "cpe:2.3:a:none:pache_log4j"):                  # 낱말의 가운데는 보지 않는다
             found = kq.find(self.build, missing)
-            self.assertFalse(found["found"])
-            self.assertIn("  이 자료에 없음(영향 없음이라는 뜻이 아님)", list(kq.show_product(self.build, found)))
+            self.assertEqual((found["found"], found["notices"]), (False, {}))
+            self.assertIn("  이 제품 ID는 이 자료에 없음(영향 없음이라는 뜻이 아님)", list(kq.show_product(self.build, found)))
+        found = kq.find(self.build, "cpe:2.3:a:apache:apache_log4j")                                           # ID는 없지만 이름이 공지에 있다
+        self.assertEqual((found["found"], found["subjects"], list(found["notices"])), (True, None, ["KISA-B0000133-1"]))
 
     def test_packages_do_not_change(self):
         found = {x["id"]: x for x in kq.by_package(self.build, f"{LOG4J}@2.14.0")["vulnerabilities"]}["CVE-2021-44228"]
@@ -376,7 +386,8 @@ class TangledTableQueryTest(Base):
     def test_everything_the_original_says_is_shown(self):
         found = kq.find(self.build, "Apache Log4j2")            # 같은 이름의 CPE가 따로 있어도 대응표의 제품을 보인다
         self.assertEqual(found["exact"]["entity_id"], "product:log4j")
-        self.assertEqual([x["id"] for x in found["subjects"]], ["CVE-2021-44228", "CVE-2026-3004", "KISA-B0000302-10", "KISA-B0000302-12"])
+        self.assertEqual([x["id"] for x in found["subjects"]],
+                         ["CVE-2021-44228", "CVE-2026-3004", *(f"KISA-B0000302-{n}" for n in (10, 12, 16, 17))])
         text = "\n".join(kq.show_name(self.build, found))
         self.assertIn("cpe:2.3:a:other:apache_log4j2: 3.0 미만 영향 — NVD", text)              # 번호로 이은 CVE는 다른 제품의 진술도 보인다
         self.assertIn("공지 2026-01-02 KISA-B0000302-12 본문만 있는 공지", text)
@@ -386,6 +397,22 @@ class TangledTableQueryTest(Base):
         claims = [({"asserter": who}, f"{who} {n}") for who, count in (("kisa", 30), ("nist-nvd", 25)) for n in range(count)]
         lines = kq.cut_but_kisa(claims)
         self.assertEqual((len(lines), sum(x.startswith("kisa ") for x in lines), lines[20]), (51, 30, "… 5건 줄임(--json으로 모두 보기)"))
+
+        def text(show, name):
+            return "\n".join(show(self.build, kq.find(self.build, name)))
+        for show, name in ((kq.show_id, "KISA-B0000302-17"), (kq.show_product, "product:log4j"), (kq.show_name, "Apache Log4j2")):
+            self.assertEqual([n for n in range(25) if f"3.{n} 이하" not in text(show, name)], [], name)
+        gone = text(kq.show_id, "KISA-B0000302-19")
+        self.assertIn("철회되거나 삭제된 레코드", gone)
+        self.assertEqual([n for n in range(25) if f"4.{n} 이하" not in gone], [])
+        package = text(kq.show_package, "pkg:maven/org.apache.logging.log4j/log4j-core@2.14.1")
+        self.assertEqual([n for n in range(8) if f"이름이 같은 진술: KISA log4j-core (이름만 있음) 2.{n} 이하" not in package], [])
+
+    def test_a_notice_may_state_the_fix_in_its_text(self):
+        """해결 버전 칸을 읽지 못한 공지에서 "적은 출처 없음"이라고 하면 틀릴 수 있다."""
+        text = "\n".join(kq.show_id(self.build, kq.find(self.build, "KISA-B0000302-17")))
+        self.assertIn("해결 버전으로 읽은 값이 없음, KISA 공지 원문에서 확인", text)
+        self.assertNotIn("적은 출처 없음", text)
 
 
 class SummaryTest(unittest.TestCase):

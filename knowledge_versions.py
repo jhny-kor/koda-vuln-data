@@ -339,6 +339,13 @@ def name_key(text):
     return " ".join(unicodedata.normalize("NFKC", text).lower().split())
 
 
+def name_finder(names):
+    """이름 키에 이 이름들 가운데 하나가 있는지 보는 함수. 로마자 낱말의 가운데는 보지 않는다."""
+    keys = {name_key(name) for name in names} - {""}
+    pattern = re.compile("|".join(rf"(?<![a-z0-9]){re.escape(x)}(?![a-z0-9])" for x in sorted(keys)))
+    return lambda text: any(x in text for x in keys) and bool(pattern.search(text))       # 정규식만 쓰면 전체 CVE에서 오래 걸린다
+
+
 # 이름의 대소문자를 구분하지 않는 유형. NuGet은 purl 규격과 다르지만 패키지 ID에 대소문자 구분이 없다
 _LOWER = {"composer", "github", "bitbucket", "hex", "deb", "apk", "nuget"}
 _DISTRO = {("deb", "debian"): re.compile(r"debian-([0-9]+)(?:\.[0-9]+)*"),

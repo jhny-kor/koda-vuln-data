@@ -156,7 +156,10 @@ def tangled(mini):
             cve("CVE-2026-3001", {"vendor": ASF, "product": "Apache Log4j", "cpes": ["cpe:2.3:a:other:thing:1.0:*:*:*:*:*:*:*"]}),      # 식별자가 있다
             cve("CVE-2026-3002", {"product": "Apache Log4j"}),                                                                      # 공급자가 없다
             *(cve(f"CVE-2026-300{n}", NA, *[{"vendor": "딴 회사", "product": "Apache Log4j3"}] * (n == 4), descriptions=[{"lang": "en", "value": f"An issue in {text} allows x."}])
-              for n, text in ((3, "Apache  LOG4J 1.x"), (4, "Apache Log4j"), (5, "xApache Log4jx")))]
+              for n, text in ((3, "Apache  LOG4J 1.x"), (4, "Apache Log4j"), (5, "xApache Log4jx"))),
+            *(cve(f"CVE-2026-31{n:02}", NA, title=f"Apache Log4j {n}") for n in range(20)),                                         # 제목에만, 나눠 읽는 모든 부분에
+            cve("CVE-2026-3200", NA, descriptions=[{"lang": "en", "value": f"A product of {ASF}."}]), cve("CVE-2026-3201", NA)]     # 공급자만, ADP에만
+    more[-1]["containers"]["adp"] = [{"providerMetadata": {"orgId": ORG}, "descriptions": [{"lang": "en", "value": "Apache Log4j"}]}]
     mini.cvelist(CVES | {x["cveMetadata"]["cveId"]: x for x in more})
     mini.nvd([*NVDS, *(nvd(x["cveMetadata"]["cveId"]) for x in more if x["cveMetadata"]["cveId"] != "CVE-2026-3004"),
               nvd("CVE-2026-3004", {"nodes": [matches("a:other:apache_log4j2", versionEndExcluding="3.0")]})])
@@ -164,10 +167,14 @@ def tangled(mini):
         "B0000302/10": ("제조사를 적은 공지", notice(["제조사", "제품", "영향 버전"], ["딴 회사", "Apache Log4j", "1.0 이하"], [ASF, "Apache Log4j2", "2.0 이하"]), []),
         "B0000302/11": ("제품만 적은 공지", notice(["제품"], ["Apache Log4j2"]), []), "B0000302/12": ("본문만 있는 공지", notice(["x"]), []),
         "B0000302/13": ("로그포제이 안내", notice(["x"], body="<p>CVE-2021-44228</p>"), []), "B0000302/14": ("로그포제이 다른 안내", notice(["x"]), []),
-        "B0000302/15": ("CVE로 이어진 공지", notice(["CVE ID", "제품"], ["CVE-2021-44228", "Apache Log4j3"]), [])})
+        "B0000302/16": ("제조사 표기가 둘인 공지", notice(["제조사명", "제품", "영향 버전"], ["(주)아파치", "Apache Log4j4", "1.0 이하"], [ASF, "Apache Log4j4", "2.0 이하"]), []),
+        "B0000302/17": ("영향 버전이 많은 공지", notice(["제품", "영향 버전"], *(["Apache Log4j2", f"3.{n} 이하"] for n in range(25))), []),
+        "B0000302/18": ("패키지 이름을 적은 공지", notice(HEAD[:3], *(["CVE-2021-44228", "log4j-core", f"2.{n} 이하"] for n in range(8))), []),
+        "B0000302/19": ("삭제된 공지", notice(["제품", "영향 버전"], *(["없어진 제품", f"4.{n} 이하"] for n in range(25))), []),
+        "B0000302/15": ("CVE로 이어진 공지", notice(["CVE ID", "제품"], ["CVE-2021-44228", "Apache Log4j3"]), [])}, B0000302_19={"state": "deleted", "deletedAt": "2026-12-23T00:00:00+00:00"})
 
 
-TANGLED = [entry("log4j", "로그포제이", ["Apache Log4j", "Apache Log4j2", "Apache Log4j3"], ["cpe:2.3:a:apache:log4j"], ["KISA-B0000302-12", "CVE-2026-3004"], [ASF])]
+TANGLED = [entry("log4j", "로그포제이", ["Apache Log4j", "Apache Log4j2", "Apache Log4j3", "Apache Log4j4"], ["cpe:2.3:a:apache:log4j"], ["KISA-B0000302-12", "CVE-2026-3004"], [ASF])]
 
 
 # ── 저장소 ────────────────────────────────────────────
@@ -448,7 +455,7 @@ class TangledTableTest(Base):
 
     def test_only_what_the_original_says_is_linked(self):
         rows = dict(self.rows("SELECT subject || ' ' || (value ->> '$.product.name'), object FROM claim_row WHERE predicate = 'product_status' "
-                              "AND (subject LIKE 'vuln:CVE-2026-300%' AND asserter LIKE 'cna:%' OR subject = 'adv:KISA-B0000302-10') ORDER BY n"))
+                              "AND (subject LIKE 'vuln:CVE-2026-300%' AND asserter LIKE 'cna:%' OR subject = 'adv:KISA-B0000302-10') AND subject NOT GLOB '*-31[0-9][0-9]' ORDER BY n"))
         self.assertEqual(rows, {
             "vuln:CVE-2026-3001 Apache Log4j": "cpe:2.3:a:other:thing",         # 출처가 적은 식별자는 바꾸지 않는다
             "vuln:CVE-2026-3002 Apache Log4j": None,                            # 공급자가 없어도 되는 것은 KISA뿐이다
@@ -459,11 +466,13 @@ class TangledTableTest(Base):
     def test_what_was_not_linked_is_reported(self):
         seen = {ident.removeprefix("대응표 후보: "): x["items"] for (ident, source), x in self.report.items()
                 if source == "curation" and ident.startswith("대응표 후보")}
+        self.assertEqual(self.report["제목이나 설명을 읽지 못해 대응표와 맞춰 보지 못한 CVE", "curation"]["items"], [])
         self.assertEqual(seen, {
             "표의 이름이나 공급자가 있지만 이어지지 않은 제품 이름": [
-                ["apache log4j", ""], ["apache log4j2", ""], ["apache log4j3", "딴 회사"]],       # 3002, 공지 11, 3004. 공지 15는 CVE로 닿는다
+                ["apache log4j", ""], ["apache log4j2", ""], ["apache log4j3", "딴 회사"],       # 3002, 공지 11, 3004. 공지 15는 CVE로 닿는다
+                ["apache log4j4", ""]],                                                             # 공지 16: 한 행은 이어졌지만 다른 행이 남았다
             "제목에 표의 이름이나 공급자가 있지만 이어지지 않은 KISA 공지": [["KISA-B0000302-14", "로그포제이 다른 안내"]],     # 13은 이어진 CVE를 언급한다
-            "제목이나 설명에 표의 이름이나 공급자가 있지만 이어지지 않은 CVE": ["CVE-2026-3003"]})
+            "제목이나 설명에 표의 이름이나 공급자가 있지만 이어지지 않은 CVE": ["CVE-2026-3003", *(f"CVE-2026-31{n:02}" for n in range(20)), "CVE-2026-3200", "CVE-2026-3201"]})
 
 
 class RefusalTest(unittest.TestCase):
@@ -730,10 +739,13 @@ class RefusalTest(unittest.TestCase):
         empty = {"cveMetadata": {"state": "PUBLISHED"}}
         broken = json.loads(json.dumps(CVES)) | {"CVE-2026-2001": empty | {"x": "GHSA-2222-2222-2222"}}
         self.mini.cvelist(broken)
+        self.mini.table(TABLE)
         self.assertRefused("격리 비율 cvelist 1")
         limit, kb.QUARANTINE_LIMIT = kb.QUARANTINE_LIMIT, 1
         self.addCleanup(setattr, kb, "QUARANTINE_LIMIT", limit)
         folder = self.mini.build()
+        report = {x["id"]: x for x in json.loads((folder / "validation-report.json").read_text())["checks"]}
+        self.assertEqual(report["제목이나 설명을 읽지 못해 대응표와 맞춰 보지 못한 CVE"]["items"], ["CVE-2026-2001"])      # 대응표 후보를 찾다가 멈추지 않는다
         lost, = json.loads((folder / "quarantined-ids.json").read_text())
         self.assertEqual((lost["record_id"], lost["related_ids"]), ("cvelist:CVE-2026-2001", ["CVE-2026-2001", "GHSA-2222-2222-2222"]))
         build = kq.Build(folder, NOW)
@@ -755,6 +767,19 @@ class RefusalTest(unittest.TestCase):
 
 
 class PartsTest(unittest.TestCase):
+    def test_unreadable_cve_does_not_stop_the_search(self):
+        def boxes(cna, **more):
+            return {"containers": {"cna": cna, **more}}
+        good = boxes({"title": "x", "descriptions": [{"value": "Apache Log4j"}]})
+        bad = [{}, [], None, {"containers": {}}, boxes(None), boxes({"title": 1}), boxes({"descriptions": None}), boxes({"descriptions": [{"lang": "en"}]}),
+               boxes({"descriptions": [{"value": None}]}), boxes({}, adp=None), boxes({}, adp=[1])]
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "cves.zip"
+            path.write_bytes(zipped({f"cves/CVE-2026-{n:04}.json": json.dumps(data) for n, data in enumerate([good, *bad, boxes({}), good])}
+                                    | {"cves/CVE-2026-9999.json": "{", "cves/delta.json": "{}"}))
+            self.assertEqual(kb.search_cves(path, 0, 1, {"products": TANGLED}),
+                             (["CVE-2026-0000", "CVE-2026-0013"], [f"CVE-2026-{n:04}" for n in range(1, 12)] + ["CVE-2026-9999"]))
+
     def test_merge_aliases(self):
         states = {f"cvelist:CVE-2026-{n}": "active" for n in range(1, 5)} | {"cvelist:CVE-2026-9": "rejected"} | {
             f"ghsa:G{n}": "active" for n in range(40)} | {"ghsa:W": "withdrawn", "ghsa:A": "active"}
