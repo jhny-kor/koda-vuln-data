@@ -301,14 +301,14 @@
       "allow": [
         {"host": "www.debian.org", "pathPrefix": "/security/oval/"}
       ],
-      "integrity": "bzip2 CRC, 끝까지 파싱, DTD·엔터티 선언 없음, 정의마다 배포판·제목·검사 문장의 모양 일치, CVE와 패키지의 짝 중복 없음",
+      "integrity": "bzip2 CRC, 끝까지 파싱, DTD·엔터티 선언 없음, 정의마다 배포판·제목·검사 문장의 모양 일치, 제목 중복 없음(DSA는 내용이 같은 중복만 허용)",
       "monotonicSignal": "배포판별 generator timestamp",
       "dataDate": "배포판별 generator timestamp 가운데 가장 이른 것(UTC로 읽음. 뒤에 붙은 -04:00은 생성기의 고정 글자)",
       "maxBytes": 134217728,
-      "maxUnpackedBytes": 1073741824,
+      "maxUnpackedBytes": 402653184,
       "freshness": {"basis": "dataDate", "maxAgeDays": 3},
       "minIntervalHours": 20,
-      "baseline": {"records": 136870},
+      "baseline": {"records": 138406},
       "terms": {
         "status": "confirmed",
         "license": "MIT(Expat) 또는 GPL-2 이상 중 선택(Debian 웹사이트의 2012-01-25 이후 자료)",
@@ -329,7 +329,7 @@
       "allow": [
         {"host": "secdb.alpinelinux.org", "pathPrefix": "/"}
       ],
-      "integrity": "받기 전후의 last-update가 같음, 파일 안의 배포판·저장소 이름 일치, 패키지 이름 중복 없음, 항목의 모양 일치",
+      "integrity": "받기 전후의 last-update가 같음, 파일 안의 배포판·저장소 이름 일치, 패키지 이름과 JSON 키 중복 없음, 항목의 모양 일치",
       "monotonicSignal": "last-update",
       "dataDate": "last-update",
       "maxBytes": 33554432,

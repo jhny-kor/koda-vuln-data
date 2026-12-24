@@ -276,6 +276,7 @@ class StateTest(Base):
         self.assertTrue(self.run_source(self.item, accepted=accepted), self.errors)
         self.serve([1000, 1001, 1003, 1004], "2026-12-24")
         self.assertTrue(self.run_source(self.item, accepted=accepted), self.errors)
+        self.now += timedelta(days=1)
         self.serve([1000, 1001, 1004], "2026-12-25")
         self.assertFails(self.item, "CVE-2021-1003", accepted=accepted)
 
@@ -373,6 +374,7 @@ class StateTest(Base):
         stray.parent.mkdir(exist_ok=True)
         stray.write_text("모르는 파일")
         (self.root / "build").mkdir()                       # 빌드가 있으면 아무것도 지우지 않는다
+        self.now += timedelta(days=1)
         self.serve([1000, 1001, 1002, 2025], "2026-12-25")
         self.run_source(self.item, accepted={"kev": {"id_removed": {"CVE-2021-2024"}}})
         self.assertIn(digests[2], self.objects())
@@ -689,6 +691,7 @@ class CvelistTest(Base):
         self.assertIn("이른 레코드 1건: CVE-2020-0001", self.output)
         self.members[self.path("CVE-2020-0003")] = self.record("CVE-2020-0003")
         del self.members[self.path("CVE-2020-0001")]
+        self.now += timedelta(days=1)
         self.serve("2026-12-25")
         self.assertFails(self.item, "사라진 ID 1건: CVE-2020-0001")
 
@@ -895,10 +898,11 @@ class SmallSourcesTest(Base):
 
 
     @staticmethod
-    def definition(title="CVE-2026-0001 a", test=None, kind="vulnerability", number="12", count=1):
-        test = f'<criterion comment="{test or title.partition(" ")[2]} DPKG is earlier than 1.0-1"/>' * count
+    def definition(title="CVE-2026-0001 a", test=None, kind="vulnerability", number="12", count=1, version="1.0-1", cves=()):
+        test = f'<criterion comment="{test or title.partition(" ")[2]} DPKG is earlier than {version}"/>' * count
+        refs = "".join(f'<reference source="CVE" ref_id="{cve}"/>' for cve in cves)
         return (f'<definition class="{kind}"><metadata><title>{title}</title><affected><platform>Debian GNU/Linux {number}</platform>'
-                f'</affected></metadata><criteria><criterion comment="all architecture"/><criteria>{test}</criteria></criteria></definition>')
+                f'</affected>{refs}</metadata><criteria><criterion comment="all architecture"/><criteria>{test}</criteria></criteria></definition>')
 
     def debian(self, *items, made="2026-12-22T19:26:10.188-04:00", head="", other=None):
         item = source("debian", baseline={"records": 1})
@@ -912,28 +916,40 @@ class SmallSourcesTest(Base):
 
     def test_debian(self):
         make = self.definition
-        self.assertTrue(self.run_source(self.debian(make(), make("CVE-2026-0001 b", "b-data"), make("DSA-1-1 a", kind="patch"))), self.errors)
+        self.assertTrue(self.run_source(self.debian(make(), make("CVE-2026-0001 b", "b-data"), *[make("DSA-1-1 a", kind="patch", cves=["CVE-2026-0001"])] * 2)), self.errors)
         run = self.run_state("debian")
-        self.assertEqual(run["counts"], {"records": 3, "bookworm": 2, "trixie": 1})
+        self.assertEqual(run["counts"], {"records": 4, "bookworm": 2, "bookworm/DSA": 1, "trixie": 1, "trixie/DSA": 0})
         self.assertEqual(run["dataDate"], "2026-12-22T19:26:10+00:00")      # 뒤의 -04:00은 시간대가 아니다
         self.assertEqual(run["warnings"], ["bookworm: 제목과 검사 대상이 다른 정의: CVE-2026-0001 b / b-data"])
-        for items, text in (([make(), make()], "정의가 겹침"), ([make(number="13")], "배포판이 다름"), ([make("DSA-1-1 a", kind="patch")], "정의가 없음"),
+        for items, text in (([make(), make()], "정의가 겹침"), ([make(number="13")], "배포판이 다름"), ([make("DSA-1-1 a", kind="patch")], "bookworm: CVE 정의가 없음"),
+                            ([make(), make("DSA-1-1 a", kind="patch"), make("DSA-1-1 a", kind="patch", version="2")], "정의가 겹침"),
+                            ([make(), make("DSA-1-1 a", kind="patch", cves=["CVE-1"])], "모양이 다름"), ([make(kind="patch")], "모양이 다름"),
                             ([make(count=0)], "모양이 다름"), ([make(count=2)], "모양이 다름"), ([make(kind="inventory")], "모양이 다름"),
                             ([make("CVE-2026-0001", "a")], "모양이 다름"), ([make("TEMP-1 a")], "모양이 다름")):
             self.assertFails(self.debian(*items), text)
-        self.assertFails(self.debian(make(), other=["x"]), "trixie: 정의가 없음")
+        self.assertFails(self.debian(make(), other=["x"]), "trixie: CVE 정의가 없음")
         self.assertFails(self.debian(make(), make("CVE-2026-0002 a"), made="2026-12-23T19:26:10Z"), "표기가 바뀜")
         self.assertFails(self.debian(make(), make("CVE-2026-0002 a"), made="2026-12-21T19:26:10.188-04:00"), "bookworm가 과거로")
+        self.assertFails(self.debian(make(), make("CVE-2026-0002 a"), made="2026-12-25T19:26:10.188-04:00"), "bookworm가 미래임")
         self.assertFails(self.debian(make(), head="<!DOCTYPE x>"), "DTD")
+        for raw in (b"<oval_definitions><!ENTITY x></oval_definitions>", b"<oval_definitions>\0</oval_definitions>"):
+            self.assertRaisesRegex(collect.Fail, "DTD", collect.parse_xml, raw, "oval_definitions")
+        self.assertRaisesRegex(collect.Fail, "최상위 요소", collect.parse_xml, b"<other/>", "oval_definitions")
         self.assertFails(self.debian(make()) | {"maxUnpackedBytes": 10}, "상한을 넘음")
         item = self.debian(make())
         self.web.pages[item["url"].format(release="trixie")] = lambda: Response(bz2.compress(b"<oval_definitions/>")[:-4], "application/x-bzip2")
         self.assertFails(item, "EOFError")
 
-    def alpine(self, packages=None, stamps=("1798059562",), **changes):
+    def test_debian_release_drop(self):
+        many = lambda count, number="12": [self.definition(f"CVE-2026-{1000 + n} a", number=number) for n in range(count)]
+        self.assertTrue(self.run_source(self.debian(*many(400), other=many(400, "13"))), self.errors)
+        self.assertEqual(self.store.read("debian")["max"]["records.bookworm"], 400)
+        self.assertFails(self.debian(*many(150), other=many(700, "13")), "records.bookworm 건수 급감: 400 → 150")      # 합계는 늘었다
+
+    def alpine(self, packages=None, stamps=("1798059562",), body=None, **changes):
         item = source("alpine", baseline={"records": 1}, releases=["v3.22"], repositories=["main"])
         packages = packages or [{"pkg": {"name": "a", "secfixes": {"1.0-r0": ["CVE-2026-0001 XSA-1", "CVE-2026-0002"], "0": ["CVE-2026-0003"]}}}]
-        body = json.dumps({"distroversion": "v3.22", "reponame": "main", "packages": packages} | changes).encode()
+        body = json.dumps({"distroversion": "v3.22", "reponame": "main", "packages": packages if body is None else body} | changes).encode()
         self.web.pages = {item["url"] + "last-update": [lambda stamp=stamp: Response(stamp.encode() + b"\n", "application/octet-stream") for stamp in stamps],
                           item["url"] + "v3.22/main.json": lambda: Response(body)}
         return item
@@ -947,11 +963,17 @@ class SmallSourcesTest(Base):
         package = {"pkg": {"name": "a", "secfixes": {"1-r0": ["CVE-2026-0001"]}}}
         self.assertFails(self.alpine(stamps=("1798059562", "1798059563")), "자료가 바뀜")
         self.assertFails(self.alpine(stamps=("1798059561",)), "과거로 돌아감")
-        self.assertFails(self.alpine(stamps=("<html>",)), "last-update의 모양")
+        for bad in ("<html>", "179805956", "17980595620"):
+            self.assertFails(self.alpine(stamps=(bad,)), "last-update의 모양")
+        item = self.alpine()
+        self.web.pages[item["url"] + "v3.22/main.json"] = lambda: Response(b'{"packages": [], "packages": []}')
+        self.assertFails(item, "같은 키가 두 번")
+        self.assertFails(self.alpine(packages=[{"pkg": {"name": "", "secfixes": {}}}]), "항목의 모양")
+        self.assertFails(self.alpine(body=[]), "없거나 겹침")
         self.assertFails(self.alpine([package, package]), "없거나 겹침")
         self.assertFails(self.alpine(distroversion="v3.23"), "배포판이나 저장소")
         self.assertFails(self.alpine(reponame="community"), "배포판이나 저장소")
-        for bad in ([], {"1-r0": []}, {"1-r0": "CVE-2026-0001"}, {"1-r0": [None]}, {"1-r0": [""]}):
+        for bad in ([], {"1-r0": []}, {"1-r0": "CVE-2026-0001"}, {"1-r0": [None]}, {"1-r0": [7]}, {"1-r0": [""]}, {"": ["CVE-2026-0001"]}):
             self.assertFails(self.alpine([{"pkg": {"name": "a", "secfixes": bad}}]), "항목의 모양")
 
 

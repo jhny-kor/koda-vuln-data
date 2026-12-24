@@ -46,6 +46,7 @@ MAX_SECONDS = 3600          # 요청 하나(또는 git 명령 하나)의 전체 
 MIN_FREE_BYTES = 10 * 10**9
 WORKERS = min(6, os.cpu_count() or 1)
 CVE = re.compile(r"CVE-[0-9]{4}-[0-9]{4,19}")
+DSA = re.compile(r"DSA-[0-9]+-[0-9]+")
 SHA256 = re.compile(r"[0-9a-f]{64}")
 
 
@@ -354,6 +355,12 @@ def accept(context: Context, result: dict, commit: str) -> dict:
 
     for key, value in signal.items():
         need(value >= best.get(key, value), f"{key}가 과거로 돌아감: {best.get(key)} → {value}")
+        # 미래 시각을 받아들이면 그 뒤의 정상 자료가 모두 "과거로 돌아감"이 된다
+        need(value[:10] <= (context.now + timedelta(days=1)).date().isoformat(), f"{key}가 미래임: {value}")
+    # 한 배포판의 손실을 다른 배포판의 증가가 가리지 않게 따로 비교한다
+    parts = {f"records.{key}": value for key, value in counts.items() if key != "records"} if name in ("debian", "alpine") else {}
+    for key, value in parts.items():
+        need(value >= best.get(key, 0) * (1 - MAX_DROP), f"{key} 건수 급감: {best.get(key)} → {value}")
     if name != "kisa":
         if context.state is None:
             base = context.source["baseline"]["records"]
@@ -403,7 +410,7 @@ def accept(context: Context, result: dict, commit: str) -> dict:
         retired = context.state.get("retired", [])
     for dropped in runs[:-KEEP_RUNS]:
         retired += [sha for sha in [dropped.get("ids"), *(file["sha256"] for file in dropped["files"])] if sha]
-    best = best | signal | {"records": max(records, best.get("records", 0))}       # signal은 위에서 이전 이상임을 확인함
+    best = best | signal | {key: max(value, best.get(key, 0)) for key, value in ({"records": records} | parts).items()}  # signal은 위에서 이전 이상임을 확인함
     if "git" in result:
         best["commit"] = result["git"]["commit"]
     store.write(name, {"runs": runs[-KEEP_RUNS:], "max": best, "retired": retired})
@@ -690,14 +697,14 @@ def go(context: Context) -> dict:
 
 
 def debian(context: Context) -> dict:
-    """배포판마다 OVAL 파일 하나. CVE와 원본 패키지의 짝마다 정의 하나."""
+    """배포판마다 OVAL 파일 하나. CVE와 원본 패키지의 짝마다, 그리고 보안 권고(DSA)마다 정의 하나."""
     source, files, counts, signal, warnings = context.source, [], {}, {}, []
     for release, number in source["releases"].items():
         path = context.fetch(source["url"].format(release=release), f"oval-definitions-{release}.xml.bz2")
         with bz2.open(path) as file:
             raw = file.read(source["maxUnpackedBytes"] + 1)
         need(len(raw) <= source["maxUnpackedBytes"], "압축을 푼 크기가 상한을 넘음")
-        root, seen = parse_xml(raw, "oval_definitions"), set()
+        root, seen = parse_xml(raw, "oval_definitions"), {}
         # 생성기는 UTC 시각 뒤에 고정 글자 '.188-04:00'을 붙인다. 시간대로 읽으면 4시간이 어긋난다.
         made = re.fullmatch(r"(\S{19})\.188-04:00", root.findtext("{*}generator/{*}timestamp", ""))
         need(made, f"{release}: 만든 시각의 표기가 바뀜")
@@ -705,19 +712,21 @@ def debian(context: Context) -> dict:
             title, kind = item.findtext("{*}metadata/{*}title", ""), item.get("class")
             need(item.findtext("{*}metadata/{*}affected/{*}platform") == f"Debian GNU/Linux {number}",
                  f"{release}: 배포판이 다름: {title}")
-            if kind == "patch":             # DSA. 같은 내용이 CVE 정의에 있다
-                continue
-            cve, _, package = title.partition(" ")
-            tests = [found[1] for node in item.iterfind(".//{*}criterion")
+            ident, _, package = title.partition(" ")
+            tests = [found for node in item.iterfind(".//{*}criterion")
                      if (found := re.fullmatch(r"(\S+) DPKG is earlier than \S+", node.get("comment", "")))]
-            need(kind == "vulnerability" and CVE.fullmatch(cve) and package and len(tests) == 1, f"{release}: 정의의 모양이 다름: {title}")
-            if tests != [package]:          # 한 권고가 두 패키지를 고치면 생성기가 섞는다. 빌더는 검사 대상을 믿는다
-                warnings.append(f"{release}: 제목과 검사 대상이 다른 정의: {title} / {tests[0]}")
-            need(title not in seen, f"{release}: 정의가 겹침: {title}")
-            seen.add(title)
-        need(seen, f"{release}: 정의가 없음")
+            cves = [node.get("ref_id", "") for node in item.iterfind("{*}metadata/{*}reference")]
+            need(kind in ("vulnerability", "patch") and (CVE if kind == "vulnerability" else DSA).fullmatch(ident) and package
+                 and len(tests) == 1 and all(map(CVE.fullmatch, cves)), f"{release}: 정의의 모양이 다름: {title}")
+            if tests[0][1] != package:      # 한 권고가 두 패키지를 고치면 생성기가 섞는다. 빌더는 검사 대상을 믿는다
+                warnings.append(f"{release}: 제목과 검사 대상이 다른 정의: {title} / {tests[0][1]}")
+            content = tests[0][0], cves     # 생성기가 같은 DSA를 두 번 적을 때가 있다. 내용까지 같아야 한다
+            need(title not in seen or kind == "patch" and seen[title] == content, f"{release}: 정의가 겹침: {title}")
+            seen[title] = content
         files.append(path)
-        counts[release], signal[release] = len(seen), utc(made[1])
+        counts[f"{release}/DSA"] = sum(title.startswith("DSA-") for title in seen)
+        counts[release], signal[release] = len(seen) - counts[f"{release}/DSA"], utc(made[1])
+        need(counts[release], f"{release}: CVE 정의가 없음")
     return {"files": files, "signal": signal, "dataDate": min(signal.values()), "warnings": warnings,
             "counts": {"records": sum(counts.values())} | counts}
 
@@ -725,6 +734,10 @@ def debian(context: Context) -> dict:
 def alpine(context: Context) -> dict:
     """배포판과 저장소마다 파일 하나. 원본 패키지별로 고친 버전과 취약점 ID가 있다."""
     source, files, counts = context.source, [], {}
+
+    def unique(pairs: list) -> dict:
+        need(len(dict(pairs)) == len(pairs), "같은 키가 두 번 있음")
+        return dict(pairs)
 
     def updated() -> tuple[Path, str]:
         path = context.fetch(source["url"] + "last-update", "last-update")
@@ -737,14 +750,14 @@ def alpine(context: Context) -> dict:
         for repository in source["repositories"]:
             name = f"{release}/{repository}"
             path = context.fetch(f"{source['url']}{name}.json", f"{release}-{repository}.json")
-            data = json.loads(path.read_bytes())
+            data = json.loads(path.read_bytes(), object_pairs_hook=unique)
             need((data["distroversion"], data["reponame"]) == (release, repository), f"{name}: 배포판이나 저장소가 다름")
             fixes = {item["pkg"]["name"]: item["pkg"]["secfixes"] for item in data["packages"]}
             need(fixes and len(fixes) == len(data["packages"]), f"{name}: 패키지가 없거나 겹침")
             for package, versions in fixes.items():
-                need(isinstance(versions, dict) and all(
-                    isinstance(ids, list) and ids and all(isinstance(item, str) and item for item in ids)
-                    for ids in versions.values()), f"{name}: 항목의 모양이 다름: {package}")
+                need(package and isinstance(package, str) and isinstance(versions, dict) and all(
+                    version and isinstance(ids, list) and ids and all(isinstance(item, str) and item for item in ids)
+                    for version, ids in versions.items()), f"{name}: 항목의 모양이 다름: {package}")
             files.append(path)
             counts[name] = sum(len(ids) for versions in fixes.values() for ids in versions.values())
     last, again = updated()

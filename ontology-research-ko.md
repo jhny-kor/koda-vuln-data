@@ -90,7 +90,7 @@
 ### 2.4 제품 식별자
 
 - **purl 정규화:** purl 규격 저장소의 `types/*.json`과 `tests/` 시험 자료를 기준으로 합니다. 참조 라이브러리(packageurl-python)는 규격과 다르게 동작하는 부분이 있습니다(npm 이름을 소문자로 바꾸는 것 등).
-- **`distro` 수정:** `distro` 한정자를 제품 ID에 넣지 않습니다. 규격에 값이 정의돼 있지 않고 Red Hat도 쓰지 않습니다. 배포판 정보는 따로 두고 OSV 생태계 문자열(`Debian:12`, `Ubuntu:22.04:LTS`)로 정규화합니다. 기존 설계 6.4의 "distro 보존"을 고칩니다.
+- **`distro` 수정:** (2026-12-24 바뀜: Debian·Alpine 자료를 받으면서 deb·apk 제품 ID에는 `distro`를 넣습니다. 명세서 4절) `distro` 한정자를 제품 ID에 넣지 않습니다. 규격에 값이 정의돼 있지 않고 Red Hat도 쓰지 않습니다. 배포판 정보는 따로 두고 OSV 생태계 문자열(`Debian:12`, `Ubuntu:22.04:LTS`)로 정규화합니다. 기존 설계 6.4의 "distro 보존"을 고칩니다.
 - **epoch 위치:** rpm은 `epoch` 한정자, deb는 버전 안에 있습니다. 버전을 뗄 때 둘 다 처리합니다.
 - **CPE↔purl 연결:** 권위 있는 대응 자료는 없습니다. 아래 두 가지만 자동 연결로 인정합니다(초안 5 검토에서 Red Hat `repository-to-cpe.json`은 저장소→제품 흐름 대응이라 제외).
   - 한 CVE 5 `affected[]` 원소 안에 CPE와 purl이 함께 있는 경우(CVE 5.2 `packageURL` + `cpes`)
