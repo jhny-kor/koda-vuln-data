@@ -7,6 +7,7 @@
 /raw/
 /state/
 /build/
+/packages/
 .collector.lock
 *.part
 .DS_Store
