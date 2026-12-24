@@ -359,8 +359,10 @@ def accept(context: Context, result: dict, commit: str) -> dict:
         need(value[:10] <= (context.now + timedelta(days=1)).date().isoformat(), f"{key}가 미래임: {value}")
     # 한 배포판의 손실을 다른 배포판의 증가가 가리지 않게 따로 비교한다
     parts = {f"records.{key}": value for key, value in counts.items() if key != "records"} if name in ("debian", "alpine") else {}
+    past = context.previous["counts"] if context.previous else {}       # 이 비교가 생기기 전의 상태에는 배포판별 최고 기록이 없다
     for key, value in parts.items():
-        need(value >= best.get(key, 0) * (1 - MAX_DROP), f"{key} 건수 급감: {best.get(key)} → {value}")
+        top = best.get(key, past.get(key.removeprefix("records."), 0))
+        need(value >= top * (1 - MAX_DROP), f"{key} 건수 급감: {top} → {value}")
     if name != "kisa":
         if context.state is None:
             base = context.source["baseline"]["records"]
@@ -727,6 +729,9 @@ def debian(context: Context) -> dict:
         counts[f"{release}/DSA"] = sum(title.startswith("DSA-") for title in seen)
         counts[release], signal[release] = len(seen) - counts[f"{release}/DSA"], utc(made[1])
         need(counts[release], f"{release}: CVE 정의가 없음")
+        if not counts[f"{release}/DSA"]:
+            warnings.append(f"{release}: 보안 권고(DSA)가 하나도 없음")      # 갓 나온 배포판이면 정상
+    need(any(counts[f"{release}/DSA"] for release in source["releases"]), "모든 배포판에 보안 권고(DSA)가 없음")
     return {"files": files, "signal": signal, "dataDate": min(signal.values()), "warnings": warnings,
             "counts": {"records": sum(counts.values())} | counts}
 

@@ -906,7 +906,7 @@ class SmallSourcesTest(Base):
 
     def debian(self, *items, made="2026-12-22T19:26:10.188-04:00", head="", other=None):
         item = source("debian", baseline={"records": 1})
-        for release, number, body in (("bookworm", "12", items), ("trixie", "13", other or [self.definition(number="13")])):
+        for release, number, body in (("bookworm", "12", items), ("trixie", "13", other or [self.definition(number="13"), self.definition("DSA-2-1 a", kind="patch", number="13")])):
             made = made if number == "12" else made.replace("T19", "T20")       # 가장 이른 시각이 기준일
             text = (f'<?xml version="1.0"?>{head}<oval_definitions xmlns="urn:x" xmlns:o="urn:y"><generator><o:timestamp>{made}</o:timestamp>'
                     f'</generator><definitions>{"".join(body)}</definitions></oval_definitions>')
@@ -918,16 +918,19 @@ class SmallSourcesTest(Base):
         make = self.definition
         self.assertTrue(self.run_source(self.debian(make(), make("CVE-2026-0001 b", "b-data"), *[make("DSA-1-1 a", kind="patch", cves=["CVE-2026-0001"])] * 2)), self.errors)
         run = self.run_state("debian")
-        self.assertEqual(run["counts"], {"records": 4, "bookworm": 2, "bookworm/DSA": 1, "trixie": 1, "trixie/DSA": 0})
+        self.assertEqual(run["counts"], {"records": 5, "bookworm": 2, "bookworm/DSA": 1, "trixie": 1, "trixie/DSA": 1})
         self.assertEqual(run["dataDate"], "2026-12-22T19:26:10+00:00")      # 뒤의 -04:00은 시간대가 아니다
         self.assertEqual(run["warnings"], ["bookworm: 제목과 검사 대상이 다른 정의: CVE-2026-0001 b / b-data"])
         for items, text in (([make(), make()], "정의가 겹침"), ([make(number="13")], "배포판이 다름"), ([make("DSA-1-1 a", kind="patch")], "bookworm: CVE 정의가 없음"),
                             ([make(), make("DSA-1-1 a", kind="patch"), make("DSA-1-1 a", kind="patch", version="2")], "정의가 겹침"),
+                            ([make(), make("DSA-1-1 a", kind="patch"), make("DSA-1-1 a", kind="patch", cves=["CVE-2026-0001"])], "정의가 겹침"),
                             ([make(), make("DSA-1-1 a", kind="patch", cves=["CVE-1"])], "모양이 다름"), ([make(kind="patch")], "모양이 다름"),
+                            ([make(), make("DSA-1-1x a", kind="patch")], "모양이 다름"), ([make(), make("DSA-1-1 a", kind="inventory")], "모양이 다름"),
                             ([make(count=0)], "모양이 다름"), ([make(count=2)], "모양이 다름"), ([make(kind="inventory")], "모양이 다름"),
                             ([make("CVE-2026-0001", "a")], "모양이 다름"), ([make("TEMP-1 a")], "모양이 다름")):
             self.assertFails(self.debian(*items), text)
         self.assertFails(self.debian(make(), other=["x"]), "trixie: CVE 정의가 없음")
+        self.assertFails(self.debian(make(), other=[make(number="13")]), "모든 배포판에 보안 권고(DSA)가 없음")
         self.assertFails(self.debian(make(), make("CVE-2026-0002 a"), made="2026-12-23T19:26:10Z"), "표기가 바뀜")
         self.assertFails(self.debian(make(), make("CVE-2026-0002 a"), made="2026-12-21T19:26:10.188-04:00"), "bookworm가 과거로")
         self.assertFails(self.debian(make(), make("CVE-2026-0002 a"), made="2026-12-25T19:26:10.188-04:00"), "bookworm가 미래임")
@@ -940,11 +943,21 @@ class SmallSourcesTest(Base):
         self.web.pages[item["url"].format(release="trixie")] = lambda: Response(bz2.compress(b"<oval_definitions/>")[:-4], "application/x-bzip2")
         self.assertFails(item, "EOFError")
 
+    def test_debian_release_without_advisories(self):
+        self.assertTrue(self.run_source(self.debian(self.definition())), self.errors)
+        self.assertEqual(self.run_state("debian")["warnings"], ["bookworm: 보안 권고(DSA)가 하나도 없음"])
+
     def test_debian_release_drop(self):
-        many = lambda count, number="12": [self.definition(f"CVE-2026-{1000 + n} a", number=number) for n in range(count)]
+        many = lambda count, number="12": [self.definition(f"CVE-2026-{1000 + n} a", number=number) for n in range(count)] + [
+            self.definition("DSA-1-1 a", kind="patch", number=number)]
         self.assertTrue(self.run_source(self.debian(*many(400), other=many(400, "13"))), self.errors)
         self.assertEqual(self.store.read("debian")["max"]["records.bookworm"], 400)
         self.assertFails(self.debian(*many(150), other=many(700, "13")), "records.bookworm 건수 급감: 400 → 150")      # 합계는 늘었다
+        path = self.root / "state/debian.json"          # 배포판별 최고 기록이 생기기 전의 상태로 되돌린다
+        old = json.loads(path.read_text())
+        old["max"] = {key: value for key, value in old["max"].items() if not key.startswith("records.")}
+        path.write_text(json.dumps(old))
+        self.assertFails(self.debian(*many(150), other=many(700, "13")), "records.bookworm 건수 급감: 400 → 150")
 
     def alpine(self, packages=None, stamps=("1798059562",), body=None, **changes):
         item = source("alpine", baseline={"records": 1}, releases=["v3.22"], repositories=["main"])
@@ -970,6 +983,8 @@ class SmallSourcesTest(Base):
         self.assertFails(item, "같은 키가 두 번")
         self.assertFails(self.alpine(packages=[{"pkg": {"name": "", "secfixes": {}}}]), "항목의 모양")
         self.assertFails(self.alpine(body=[]), "없거나 겹침")
+        self.assertFails(self.alpine(packages=[{"pkg": {"name": 7, "secfixes": {}}}]), "항목의 모양")
+        self.assertFails(self.alpine(packages=[{"pkg": {"name": "a", "secfixes": {"1-r0": ["CVE-2026-0001"]}}}]), "records.v3.22/main 건수 급감: 3 → 1")
         self.assertFails(self.alpine([package, package]), "없거나 겹침")
         self.assertFails(self.alpine(distroversion="v3.23"), "배포판이나 저장소")
         self.assertFails(self.alpine(reponame="community"), "배포판이나 저장소")
