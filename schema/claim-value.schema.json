@@ -336,7 +336,7 @@
           "type": "object",
           "additionalProperties": false,
           "required": ["type", "status", "name"],
-          "properties": {"type": {"enum": ["weakness", "category", "view", "attack_pattern"]}, "status": {"type": "string"}, "name": {"type": "string"}}
+          "properties": {"type": {"enum": ["weakness", "category", "view", "attack_pattern", "product"]}, "status": {"type": "string"}, "name": {"type": "string"}}
         }
       }
     },

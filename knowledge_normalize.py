@@ -24,7 +24,7 @@ import collect
 from knowledge_versions import distro_purl, make_purl, name_key, parse, product_purl
 
 RULES = {"CVE-0", "CVE-STAR", "CVE-WILD", "RUSTSEC-REQ", "DEBIAN-OVAL", "ALPINE-SECFIXES", "KISA-GRID", "KISA-CVE-TEXT",
-         "KISA-ADVISORY-SET", "KISA-PRODUCT", "K1", "K2", "K5", "K6", "K7", "K8"}
+         "KISA-ADVISORY-SET", "KISA-PRODUCT", "KODA-PRODUCT", "K1", "K2", "K5", "K6", "K7", "K8"}
 CVE = r"CVE-[0-9]{4}-[0-9]{4,19}"
 GHSA = r"GHSA(?:-[23456789cfghjmpqrvwx]{4}){3}"
 SCHEMA = Path(__file__).with_name("schema") / "claim-value.schema.json"
@@ -325,7 +325,7 @@ class Output:
 
 def bucket(line):
     """합치기 단위. 글자 순서가 주장의 정렬 순서와 같아야 한다: CVE는 연도와 번호 첫 자리, 나머지는 ID의 종류."""
-    return line[:15] if line.startswith("vuln:CVE-") else line[:line.index("-")]
+    return line[:15] if line.startswith("vuln:CVE-") else "product" if line.startswith("product:") else line[:line.index("-")]
 
 
 def read_blocks(result, table):

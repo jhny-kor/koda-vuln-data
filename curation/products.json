@@ -1,0 +1,190 @@
+{
+ "version": 1,
+ "date": "2026-12-24",
+ "products": [
+  {
+   "id": "jeus",
+   "name": "JEUS",
+   "names": ["JEUS", "제우스", "JEUS 7", "JEUS 8"],
+   "vendors": ["TmaxSoft", "티맥스소프트"],
+   "cpe": ["cpe:2.3:a:tmaxsoft:jeus"],
+   "about": [],
+   "evidence": [{"id": "KISA-B0000133-35196", "sha256": "4549546a02ae3c4b6e845f641d80e9e29c36bcbd9654a700bb83a3de72c40bde"}, {"id": "KISA-B0000302-35195", "sha256": "b1bde55b9523111e429d92851cd05e969b006b61fc6adaef6c62b87090b4d50e"}],
+   "reviewedBy": null,
+   "reviewed": null
+  },
+  {
+   "id": "genian-nac",
+   "name": "Genian NAC",
+   "names": ["Genian NAC", "Genian NAC V4.0", "Genian NAC V5.0", "Genian NAC LTS V5.0", "Genian NAC Suite V4.0", "Genian NAC Suite V5.0", "Genian NAC V5.0 & Genian NAC Suite V5.0", "Genian NAC 4.0.175 Release", "Genian NAC 5.0.65 LTS Release", "Genian NAC 5.0.75 LTS Release", "Genian NAC 5.0.85 Release Stable", "Genian NAC 5.0.86 Release"],
+   "vendors": ["Genians", "Genians Co., Ltd", "Genians, Inc", "지니언스"],
+   "cpe": ["cpe:2.3:a:genians:genian_nac"],
+   "about": ["KISA-B0000133-36182", "KISA-B0000133-71160"],
+   "evidence": [{"id": "KISA-B0000133-36182", "sha256": "b046debb13f9b28dd0d08ec02a798ace3e12ba51d0e77a3022a8e82fa6f41234"}, {"id": "KISA-B0000133-71160", "sha256": "2593b20353af45b127082f072214b1d8cf3bc859d3429cb96533e6e023c8aa05"}, {"id": "KISA-B0000302-71335", "sha256": "bcc68afc6e0f88c8a2d8f1f7ba4581ae8148725e974e0228a5e22e390ab9ece1"}, {"id": "KISA-B0000302-72275", "sha256": "89173666b0bb1c11629804cbade67154f9c01a7f3e69d90e9eb18887a56f8211"}],
+   "reviewedBy": null,
+   "reviewed": null
+  },
+  {
+   "id": "genian-ztna",
+   "name": "Genian ZTNA",
+   "names": ["Genian ZTNA", "Genian ZTNA V6.0", "Genian ZTNA 6.0.26 LTS Release", "Genian ZTNA 6.0.35 LTS Release", "Genian ZTNA 6.0.45 Release Stable", "Genian ZTNA 6.0.46 Release"],
+   "vendors": ["Genians", "Genians Co., Ltd", "Genians, Inc", "지니언스"],
+   "cpe": ["cpe:2.3:a:genians:genian_ztna"],
+   "about": ["KISA-B0000133-71160"],
+   "evidence": [{"id": "KISA-B0000133-71160", "sha256": "2593b20353af45b127082f072214b1d8cf3bc859d3429cb96533e6e023c8aa05"}, {"id": "KISA-B0000302-71335", "sha256": "bcc68afc6e0f88c8a2d8f1f7ba4581ae8148725e974e0228a5e22e390ab9ece1"}, {"id": "KISA-B0000302-72275", "sha256": "89173666b0bb1c11629804cbade67154f9c01a7f3e69d90e9eb18887a56f8211"}],
+   "reviewedBy": null,
+   "reviewed": null
+  },
+  {
+   "id": "genian-ssl-pns",
+   "name": "Genian SSL PNS",
+   "names": ["Genian SSL PNS", "Genian SSL PNS (frodo-core)", "Genian SSL PNS (watchcat-ui)", "Genian SSL PNS (xenics_auther)"],
+   "vendors": ["Genians", "Genians Co., Ltd", "Genians, Inc", "지니언스"],
+   "cpe": [],
+   "about": [],
+   "evidence": [{"id": "KISA-B0000302-72272", "sha256": "9c8fff3a8e31b2593490c17bea4e73ec5ad044cd18c0959ff493c3dcdf927b05"}, {"id": "KISA-B0000302-72276", "sha256": "3a73c296bd6aa127dc5a875c89dcb091a6f0ccd7fd0f5bf0acf8a310e4ebf44f"}],
+   "reviewedBy": null,
+   "reviewed": null,
+   "note": "괄호 안은 구성 모듈입니다."
+  },
+  {
+   "id": "oz-report",
+   "name": "OZ Report",
+   "names": ["OZ Report"],
+   "vendors": ["FORCS", "포시에스"],
+   "cpe": [],
+   "about": ["KISA-B0000133-71978"],
+   "evidence": [{"id": "KISA-B0000133-71978", "sha256": "f38496bc13c564625ecdd4f69c2b46b1769c210d6e3142a3ed13323515ce72b0"}],
+   "reviewedBy": null,
+   "reviewed": null,
+   "note": "표의 제품 칸 머리말이 '제품명 - 모듈명'이라 이름을 읽지 못해 공지 번호로 잇습니다."
+  },
+  {
+   "id": "oz-viewer",
+   "name": "OZ Viewer",
+   "names": ["OZ Viewer"],
+   "vendors": ["포시에스"],
+   "cpe": [],
+   "about": ["KISA-B0000133-36475"],
+   "evidence": [{"id": "KISA-B0000133-36475", "sha256": "0f560ce294e7e888a8809f87427797bc3a5db85d3658ab89162df4f3b47131a2"}],
+   "reviewedBy": null,
+   "reviewed": null,
+   "note": "표에는 구성 파일 이름(ZTransferX.cab, WebLauncher)만 있어 공지 번호로 잇습니다. OZ Report와 같은 제품이라는 근거를 찾지 못해 따로 둡니다."
+  },
+  {
+   "id": "report-designer",
+   "name": "M2Soft Report Designer",
+   "names": ["Report Designer 5.0", "Report Designer Viewer"],
+   "vendors": ["M2Soft", "엠투소프트"],
+   "cpe": ["cpe:2.3:a:m2soft:report_designer"],
+   "about": ["KISA-B0000133-25843", "KISA-B0000133-25844", "KISA-B0000133-27684"],
+   "evidence": [{"id": "KISA-B0000133-24464", "sha256": "43ac0336b95d282bdf32391bd7e07ca1bf7871219d450f5062c60f03278e740c"}, {"id": "KISA-B0000133-25844", "sha256": "7c339894f2fcdf9fc3454253dd9a982f92cbd92d70518fe3bf89e3f431b17fda"}, {"id": "KISA-B0000133-27684", "sha256": "254df45c1ff93426a27eec34ac86e2d3b465657a1aa562641629160eb340e1fa"}],
+   "reviewedBy": null,
+   "reviewed": null
+  },
+  {
+   "id": "crownix",
+   "name": "Crownix",
+   "names": ["Crownix Report", "Crownix Report 6.0", "Crownix ERS & Report 6.0", "CROWNIX Report & ERS 6.0", "ERS DataServer", "ERS ReportingServer 엔진(JavaViewer)"],
+   "vendors": ["M2Soft", "엠투소프트"],
+   "cpe": [],
+   "about": ["KISA-B0000133-25843", "KISA-B0000133-25844"],
+   "evidence": [{"id": "KISA-B0000133-24464", "sha256": "43ac0336b95d282bdf32391bd7e07ca1bf7871219d450f5062c60f03278e740c"}, {"id": "KISA-B0000133-25844", "sha256": "7c339894f2fcdf9fc3454253dd9a982f92cbd92d70518fe3bf89e3f431b17fda"}, {"id": "KISA-B0000133-72285", "sha256": "526cbdefc158cdf18aaf83398ae74093094cfede53ef2c47e205106170f354c1"}],
+   "reviewedBy": null,
+   "reviewed": null
+  },
+  {
+   "id": "dext5-upload",
+   "name": "DEXT5 Upload",
+   "names": ["DEXT5 Upload", "Dext5 Upload (dext5.ocx)", "dext5.ocx(DEXT5 Upload Control)", "Dext.ocx ActiveX Control in Dext5 Upload"],
+   "vendors": ["RAONWIZ", "RAONWIZ Inc", "Raonwiz,inc", "라온위즈"],
+   "cpe": ["cpe:2.3:a:dext5:dext5upload"],
+   "about": ["KISA-B0000133-30080", "CVE-2020-13442"],
+   "evidence": [{"id": "KISA-B0000302-35343", "sha256": "d62ff37dea71eff5372024f885e424ff20d511b3866df29c316524ffb08ab061"}, {"id": "KISA-B0000302-36230", "sha256": "140806df82206d06d34794d16cfd599a91d5200c66e00a94e438a7b80b36ab35"}, {"id": "KISA-B0000302-36311", "sha256": "313edda864ecf727135404fdcb1ab21b9c3aa9d0bfb607184e66e80584c339a6"}],
+   "reviewedBy": null,
+   "reviewed": null,
+   "note": "cpe:2.3:a:dext5:dext5는 Upload와 Editor의 취약점에 함께 쓰이고 cpe:2.3:a:raonwiz:dext5는 제품군 이름이라 넣지 않았습니다."
+  },
+  {
+   "id": "dext5-editor",
+   "name": "DEXT5 Editor",
+   "names": ["DEXT5 Editor", "DEXT5Editor"],
+   "vendors": ["RAONWIZ", "RAONWIZ Inc", "Raonwiz,inc", "라온위즈"],
+   "cpe": ["cpe:2.3:a:dext5:dext5_editor"],
+   "about": ["CVE-2020-13894"],
+   "evidence": [{"id": "KISA-B0000302-36084", "sha256": "1f250624885c0f9b1bbbd5e2144381cd8aa09f693d17cb2c48d56fee88373515"}],
+   "reviewedBy": null,
+   "reviewed": null
+  },
+  {
+   "id": "raon-k-upload",
+   "name": "RAON K Upload",
+   "names": ["RAON K Upload", "RAON KUpload", "RAONWIZ K Upload", "K Upload", "raonk.exe", "RAON K Upload 2018 (Server Library)"],
+   "vendors": ["RAONWIZ", "RAONWIZ Inc", "Raonwiz,inc", "라온위즈"],
+   "cpe": ["cpe:2.3:a:raonwiz:raon_k_upload", "cpe:2.3:a:raonwiz:raon_kupload"],
+   "about": [],
+   "evidence": [{"id": "KISA-B0000302-35423", "sha256": "8eec3a738dbc6b0d9098d8fd7ac1a914ee6ecbff0fa8722d98206e3daa276f37"}, {"id": "KISA-B0000302-35493", "sha256": "22ac8ab20c1a60a8a4056f61f9c2a21bb131972508f0853cf90499d36da74abd"}, {"id": "KISA-B0000302-36165", "sha256": "1ae458cf964c213e304e78aff3c27e9e915ddb8534af6efd803aa6344f78a7c7"}, {"id": "KISA-B0000133-71782", "sha256": "02ac7b846946455371b33eb954a5844c14629757cc414bd57adabc18f55ed898"}],
+   "reviewedBy": null,
+   "reviewed": null,
+   "note": "cpe:2.3:a:raonwiz:k_upload는 넣지 않았습니다. NVD가 이 CPE를 붙인 CVE는 CVE-2020-7817뿐인데 CVE 레코드의 제품은 ActiveSoft MyBrowserPlus입니다."
+  },
+  {
+   "id": "innorix-agent",
+   "name": "INNORIX Agent",
+   "names": ["INNORIX Agent", "INNORIX Agent.exe", "이노릭스 Agent"],
+   "vendors": ["INNORIX", "이노릭스"],
+   "cpe": ["cpe:2.3:a:innorix:file_transfer_solution"],
+   "about": ["KISA-B0000133-66748", "KISA-B0000133-72210"],
+   "evidence": [{"id": "KISA-B0000302-35983", "sha256": "edff443c9f25ebf43371cb398254e7e20aa27912a339b576bb9f3fdf8e623e0f"}, {"id": "KISA-B0000133-66748", "sha256": "6b4413d934aa59b05a4293b3193c5198add50a0295ae8fa9984096f13fd8941f"}, {"id": "KISA-B0000133-71686", "sha256": "4700febe237a9462c0aaa4f9648b66448bfe469b8c5db0e716416dbf61876523"}, {"id": "KISA-B0000133-72210", "sha256": "0968757b1d1ff1318baea52cf89c006e35d68de382e51acee3796af00b0056f0"}],
+   "reviewedBy": null,
+   "reviewed": null,
+   "note": "KISA-B0000133-72210의 표에는 제품이 'Agent'로만 적혀 있어 공지 번호로 잇습니다. Innorix WP는 다른 제품으로 보고 넣지 않았습니다."
+  },
+  {
+   "id": "secuve-tos",
+   "name": "Secuve TOS",
+   "names": ["Secuve TOS", "Secuve TOS 5.0 (리눅스 버전)"],
+   "vendors": ["Secuve"],
+   "cpe": [],
+   "about": [],
+   "evidence": [{"id": "KISA-B0000133-71434", "sha256": "b069799640d9ecb1adb1151f85de7c0006743f43df7ffc54d37431acdeb50d8f"}, {"id": "KISA-B0000133-72089", "sha256": "524c4f5a70e80372f860339d0a80e89159bd673a94d6ab56462da425c3e6d9c9"}],
+   "reviewedBy": null,
+   "reviewed": null
+  },
+  {
+   "id": "i-onenet",
+   "name": "i-oneNet",
+   "names": ["i-oneNet", "아이원넷"],
+   "vendors": ["Hunesion", "휴네시온"],
+   "cpe": ["cpe:2.3:a:hunesion:i-onenet"],
+   "about": [],
+   "evidence": [{"id": "KISA-B0000133-35025", "sha256": "1a64221b1d9459f39a807499a68ab94e44efd115da6a08a5dd37571831242a00"}, {"id": "KISA-B0000302-35075", "sha256": "6ccea95e2a786a7ffcb8ddd0ccaa33a55c346cf58a3966ff075e582f8944d26c"}],
+   "reviewedBy": null,
+   "reviewed": null
+  },
+  {
+   "id": "i-onengs",
+   "name": "i-oneNGS",
+   "names": ["i-oneNGS"],
+   "vendors": ["Hunesion", "휴네시온"],
+   "cpe": [],
+   "about": [],
+   "evidence": [{"id": "KISA-B0000133-71269", "sha256": "a21b81025468863748118463c35c831c84169756ee80c6a3ff160b6527bf2ae9"}],
+   "reviewedBy": null,
+   "reviewed": null,
+   "note": "시스템 접근제어·계정관리 제품으로, 망연계 제품인 i-oneNet과 다릅니다."
+  },
+  {
+   "id": "hunesion-ngs",
+   "name": "휴네시온 NGS",
+   "names": [],
+   "vendors": ["Hunesion", "휴네시온"],
+   "cpe": [],
+   "about": ["KISA-B0000133-71269"],
+   "evidence": [{"id": "KISA-B0000133-71269", "sha256": "a21b81025468863748118463c35c831c84169756ee80c6a3ff160b6527bf2ae9"}],
+   "reviewedBy": null,
+   "reviewed": null,
+   "note": "표의 이름 'NGS'만으로는 다른 회사 제품과 구분할 수 없어 공지 번호로 잇습니다."
+  }
+ ]
+}

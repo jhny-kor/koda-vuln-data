@@ -15,7 +15,7 @@ from pathlib import Path
 import collect
 import knowledge_query as kq
 import knowledge_versions as kv
-from test_build import BRACE, HERE, NOW, Base
+from test_build import BRACE, HERE, NOW, TABLE, Base
 
 LOG4J = "pkg:maven/org.apache.logging.log4j/log4j-core"
 XORG = "pkg:deb/debian/xorg-server@2:21.1.7-3+deb12u{}?distro=debian-12"
@@ -306,6 +306,46 @@ class QueryTest(Base):
     def test_long_lists_say_how_much_was_left_out(self):
         self.assertEqual(kq.cut(["a", "a", "b", "c"], 2), ["a", "b", "… 1건 줄임(--json으로 모두 보기)"])
         self.assertEqual(kq.cut("ab", 2), ["a", "b"])
+
+
+class TableQueryTest(Base):
+    """대응표가 있는 빌드의 조회."""
+    table = TABLE
+
+    def setUp(self):
+        self.build = kq.Build(self.folder, NOW)
+        self.addCleanup(self.build.close)
+
+    def show(self, text):
+        return "\n".join(kq.show_name(self.build, kq.find(self.build, text)))
+
+    def test_one_name_gathers_every_source(self):
+        for text in ("로그포제이", "log4j", "Apache Log4j"):         # 대응표의 이름, CPE의 이름, KISA의 이름
+            found = kq.find(self.build, text)
+            self.assertEqual(found["product"], {"id": "product:log4j", "name": "로그포제이", "reviewed": True, "record_id": "curation:log4j", "ids": ["cpe:2.3:a:apache:log4j"]})
+            self.assertEqual([(x["id"], {claim["asserter"][:4] for claim in x["claims"]}) for x in found["subjects"]], [("CVE-2021-44228", {"nist", "cna:", "kisa"})])
+        text = self.show("log4j")
+        self.assertIn("대응표에 있는 제품 1개\n    product:log4j ← ", text)
+        self.assertIn("로그포제이(product:log4j)의 자료: KODA 대응표로 모음, 사람이 검토함. 같은 제품으로 본 식별자 cpe:2.3:a:apache:log4j", text)
+        self.assertIn("product:log4j (Apache Log4j): 2.15.0 이상 (KISA) [이름을 대응표로 이음]", text)
+
+    def test_notice_whose_table_names_no_product(self):
+        text = self.show("서버 제품")
+        self.assertIn("사람이 검토하기 전", text)
+        self.assertIn("원문에 제품 표기 없음; 구분: 서버: 3.1 (KISA)", text)       # 이어지지 않은 칸도 함께 보인다
+        self.assertIn("product:server (서버 제품): 버전 표기 없음 — KODA 대응표", text)
+        self.assertIn("KISA-B0000302-4", text)
+        self.assertEqual([x["id"] for x in kq.find(self.build, "서버 제품")["subjects"]], ["CVE-2026-2001", "KISA-B0000302-4"])
+
+    def test_identifier_of_a_table_product_is_not_an_id(self):
+        self.assertEqual(kq.classify(self.build, "cpe:2.3:a:apache:log4j")[0], "name")
+        for product in ("product:log4j", "cpe:2.3:a:apache:log4j"):                             # 어느 쪽으로 찾아도 같은 취약점
+            self.assertEqual(kq.subjects_of(self.build, product), ["CVE-2021-44228"])
+
+    def test_packages_do_not_change(self):
+        found = {x["id"]: x for x in kq.by_package(self.build, f"{LOG4J}@2.14.0")["vulnerabilities"]}["CVE-2021-44228"]
+        self.assertEqual((found["result"], {unit["asserter"] for unit in found["units"]}), ("affected", {"github"}))
+        self.assertIn(("kisa", "product:log4j"), found["unused"])
 
 
 class SummaryTest(unittest.TestCase):

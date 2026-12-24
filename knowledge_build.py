@@ -81,6 +81,7 @@ def take_snapshot(root, now):
     need_committed(root)
     commit, tree = collect.git(root, "rev-parse", "HEAD", "HEAD^{tree}").decode().split()
     collect.load_curation(root)
+    load_products(root)
     store, inputs = collect.Store(root), {}
     runs = store.runs()
     for name, source in load_sources(root).items():
@@ -108,6 +109,133 @@ def load_deny(root):
         need(isinstance(item, dict) and all(item.get(field) for field in ("reason", "url", "by", "date")) and isinstance(item.get("ids"), list)
              and len(item["ids"]) == 2 and all(isinstance(x, str) for x in item["ids"]), f"alias-deny.json 항목이 틀림: {item}")
     return {frozenset(item["ids"]) for item in items}
+
+
+# ── 제품 대응표 (설계서 10.4절) ───────────────────────
+
+PRODUCT_FIELDS = {"id", "name", "names", "vendors", "cpe", "about", "evidence", "reviewedBy", "reviewed"}
+ORIGINAL = re.compile(r"KISA-B[0-9]{7}-[0-9]{1,12}|CVE-[0-9]{4}-[0-9]{4,19}")
+
+
+def load_products(root):
+    """대응표 curation/products.json. 모양이 틀리거나 이름·CPE가 두 제품에 겹치면 빌드하지 않는다. 파일이 없으면 빈 표."""
+    path = root / "curation/products.json"
+    if not path.exists():
+        return {"date": None, "products": []}
+    table = json.loads(path.read_text(encoding="utf-8"))
+    need(isinstance(table, dict) and table.keys() == {"version", "date", "products"} and table["version"] == 1
+         and isinstance(table["date"], str) and re.fullmatch(r"\d{4}-\d\d-\d\d", table["date"]) and isinstance(table["products"], list), "products.json의 모양이 틀림")
+    texts = lambda value: isinstance(value, list) and all(isinstance(x, str) and versions.name_key(x) for x in value)
+    owners = {}
+    for item in table["products"]:
+        need(isinstance(item, dict) and PRODUCT_FIELDS <= item.keys() <= PRODUCT_FIELDS | {"note"}, f"products.json 항목의 칸이 틀림: {item}")
+        need(isinstance(item["id"], str) and re.fullmatch(r"[a-z0-9]+(-[a-z0-9]+)*", item["id"]) and texts([item["name"]])
+             and all(texts(item[field]) for field in ("names", "vendors", "cpe", "about")) and all(ORIGINAL.fullmatch(x) for x in item["about"])
+             and all(x == x.lower() and len(parts := normalize.split_cpe(x)) == 5 and parts[:2] == ["cpe", "2.3"] and parts[2] in ("a", "h", "o")
+                     for x in item["cpe"])
+             and isinstance(item["evidence"], list) and item["evidence"] and all(
+                 isinstance(x, dict) and x.keys() == {"id", "sha256"} and all(isinstance(v, str) for v in x.values()) and x["id"].startswith("KISA-")
+                 and ORIGINAL.fullmatch(x["id"]) and re.fullmatch("[0-9a-f]{64}", x["sha256"]) for x in item["evidence"])
+             and (item["reviewedBy"] is None and item["reviewed"] is None or texts([item["reviewedBy"], item["reviewed"]])), f"products.json 항목이 틀림: {item}")
+        for key in {item["id"], *item["cpe"], *(("이름", versions.name_key(x)) for x in (item["name"], *item["names"]))}:
+            need(owners.setdefault(key, item) is item, f"products.json의 두 제품에 겹침: {key}")
+    return table
+
+
+def original(ident):
+    """공지·CVE 번호를 레코드 ID로."""
+    return f"kisa:{ident[5:].replace('-', '/')}" if ident.startswith("KISA-") else f"cvelist:{ident}"
+
+
+def product_claims(record, _, item):
+    """대응표 항목 하나. about은 이 제품을 다루지만 이름을 읽지 못한 원문이고, 버전은 말하지 않는다."""
+    product = f"product:{item['id']}"
+    record.subject, record.label, record.content = product, item["name"], item
+    record.claim("catalogEntry", None, {"type": "product", "status": "reviewed" if item["reviewed"] else "unreviewed", "name": item["name"]},
+                 "koda-curation", "/name")
+    for n, ident in enumerate(item["about"]):
+        record.claim("product_status", product, normalize.status_value(item["name"], {"name": item["name"]}, "unknown", "unknown", []),
+                     "koda-curation", f"/about/{n}", subject=("adv:" if ident.startswith("KISA-") else "vuln:") + ident)
+    return True
+
+
+def read_products(root, table, sha, work):
+    """대응표를 정규화 결과 하나로."""
+    out = normalize.Output(work / "products.l1", normalize.claim_check())
+    normalize.source_file(out, sha, "curation", "curation/products.json", (root / "curation/products.json").stat().st_size)
+    for n, item in enumerate(table["products"]):
+        need(out.add("curation", item["id"], sha, [f"/products/{n}"], b"", product_claims, item), f"대응표 항목을 읽지 못함: {item['id']}")
+    return out.close()
+
+
+def name_table(table):
+    """{이름 키: (제품, 공급자 이름 키, CPE)}. 작업 프로세스에 넘긴다."""
+    return {versions.name_key(name): (f"product:{item['id']}", frozenset(map(versions.name_key, item["vendors"])), frozenset(item["cpe"]))
+            for item in table["products"] for name in item["names"]}
+
+
+def table_owner(name, vendor, asserter):
+    """이름이 대응표에 있으면 그 항목. 공급자가 적혔으면 공급자도 맞아야 하고, 공급자 칸이 없어도 되는 것은 KISA뿐이다."""
+    found = PRODUCTS.get(versions.name_key(name or ""))
+    vendor = versions.name_key(vendor or "")
+    return found if found and (vendor in found[1] if vendor else asserter == "kisa") else None
+
+
+def link_products(rows):
+    """이름만 적힌 진술을 대응표의 제품에 잇는다. 출처가 적은 식별자는 바꾸지 않는다. 준 것: 규칙 KISA-PRODUCT와 결과가 다른 [(행, 규칙이 이은 CPE)]."""
+    differ = []
+    for row in rows:
+        ruled = row[DERIVATION].endswith("+KISA-PRODUCT")
+        if row[PREDICATE] not in ("product_status", "fixed_in") or row[OBJECT] and not ruled:
+            continue
+        product = json.loads(row[VALUE])["product"] or {}
+        if found := table_owner(product.get("name"), product.get("vendor"), row[ASSERTER]):
+            if ruled and row[OBJECT] not in found[2]:
+                differ.append((row, row[OBJECT]))
+            before = row[DERIVATION].removesuffix("+KISA-PRODUCT")
+            row[OBJECT], row[DERIVATION] = found[0], "parsed:KODA-PRODUCT" if before == "verbatim" else before + "+KODA-PRODUCT"
+    return differ
+
+
+def check_originals(table, records):
+    """대응표가 가리키는 공지와 CVE가 자료에 있는지."""
+    for item in table["products"]:
+        for ident in (*item["about"], *(x["id"] for x in item["evidence"])):
+            need(original(ident) in records, f"대응표 {item['id']}: 자료에 없는 원문 {ident}")
+
+
+def check_products(path, table, report):
+    """대응표에서 사람이 다시 볼 것(설계서 10.4절). 빌드를 막지 않는다."""
+    with contextlib.closing(read_only(path)) as db:
+        linked = dict(db.execute("SELECT o.id, count(DISTINCT c.subject) FROM claim c JOIN entity o ON o.n = c.object WHERE o.id LIKE 'product:%' GROUP BY o.id"))
+        report.add("대응표 제품을 직접 가리키는 취약점과 공지", linked, None, None, "curation")
+        waiting = [item["id"] for item in table["products"] if not item["reviewed"]]
+        report.add("사람이 검토하지 않은 대응표 항목", len(waiting), None, None, "curation", waiting)
+        have = {ident: (sha, state) for ident, sha, state in db.execute(
+            "SELECT r.id, f.sha256, r.state FROM record r JOIN source_file f ON f.n = r.file WHERE r.id IN (SELECT value FROM json_each(?))",
+            (json.dumps([original(x) for item in table["products"] for x in (*item["about"], *(e["id"] for e in item["evidence"]))]),))}
+        changed = [[item["id"], x["id"]] for item in table["products"] for x in item["evidence"] if have[original(x["id"])][0] != x["sha256"]]
+        report.add("대응표를 만든 뒤 바뀐 근거 공지", len(changed), None, None, "curation", changed)
+        gone = [[item["id"], x] for item in table["products"] for x in item["about"] if have[original(x)][1] != "active"]
+        report.add("철회되거나 삭제된 원문을 가리키는 대응표 항목", len(gone), None, None, "curation", gone)
+        lost = [cpe for item in table["products"] for cpe in item["cpe"] if not db.execute("SELECT 1 FROM entity WHERE id = ?", (cpe,)).fetchone()]
+        report.add("자료에 없는 대응표의 CPE", len(lost), None, None, "curation", lost)
+        # 새 공지가 다른 표기를 쓰면 이어지지 않는다. 이름이나 공급자가 보이는데 잇지 못한 것을 후보로 적는다
+        keys = lambda *fields: {versions.name_key(x) for item in table["products"] for field in fields for x in ([item[field]] if field == "name" else item[field])}
+        spot = lambda words: re.compile("|".join(rf"(?<![a-z0-9]){re.escape(x)}(?![a-z0-9])" for x in sorted(words, key=len, reverse=True)))
+        names, known = spot(keys("name", "names")), name_table(table)
+        loose = [[name, vendor] for name, vendor in db.execute("SELECT DISTINCT name_key, vendor_key FROM named_product ORDER BY 1, 2")
+                 if names.search(name) and not (name in known and (not vendor or vendor in known[name][1]))]
+        report.add("대응표 후보: 표의 이름이 들어 있지만 이어지지 않은 제품 이름", len(loose), None, None, "curation", loose)
+        words = spot(keys("name", "names", "vendors"))
+        notices = [[ident[4:], title] for ident, title in db.execute("""
+            WITH t AS (SELECT n FROM entity WHERE id LIKE 'product:%' UNION SELECT c.n FROM identifier i JOIN entity c ON c.id = i.value WHERE i.value LIKE 'cpe:%'),
+                 s AS (SELECT DISTINCT subject AS n FROM claim WHERE object IN (SELECT n FROM t))
+            SELECT e.id, h.value ->> 'title' FROM entity e JOIN claim h ON h.subject = e.n AND h.predicate = 'hasNotice'
+            WHERE e.id GLOB 'adv:KISA-*' AND e.n NOT IN (SELECT n FROM s) AND NOT EXISTS (
+                SELECT 1 FROM claim d WHERE d.subject = e.n AND d.predicate IN ('describes', 'mentions') AND d.object IN (SELECT n FROM s)) ORDER BY e.id""")
+                   if words.search(versions.name_key(title))]
+        report.add("대응표 후보: 제목에 표의 이름이나 공급자가 있지만 이어지지 않은 KISA 공지", len(notices), None, None, "curation", notices)
 
 
 def input_hash(entry):
@@ -167,11 +295,12 @@ def merge_aliases(rows, states, advisories, deny=frozenset()):
 FIELDS = ("subject", "predicate", "object", "record", "locator", "asserter", "derivation", "value")
 SUBJECT, PREDICATE, OBJECT, RECORD, LOCATOR, ASSERTER, DERIVATION, VALUE = range(8)
 INACTIVE = frozenset()                                  # 철회·거부·삭제된 레코드. start_worker가 채운다
+PRODUCTS = {}                                           # 대응표의 이름(name_table). start_worker가 채운다
 
 
-def start_worker(inactive):
-    global INACTIVE                                     # 작업마다 넘기기에는 크다
-    INACTIVE = inactive
+def start_worker(inactive, products=None):
+    global INACTIVE, PRODUCTS                           # 작업마다 넘기기에는 크다
+    INACTIVE, PRODUCTS = inactive, products or {}
 
 
 def words(text):
@@ -329,6 +458,7 @@ def merge_bucket(job):
     for subject, group in itertools.groupby((line.split("\t") for line in lines), key=lambda row: row[SUBJECT]):
         rows, start = list(group), len(text)
         outcomes += link_kisa(rows)
+        differ = link_products(rows)
         rows.sort()
         text += ["\t".join(row) for row in rows]
         active = [(n, row) for n, row in enumerate(rows, start) if row[RECORD] not in INACTIVE]
@@ -336,6 +466,9 @@ def merge_bucket(job):
         for kind, predicate, record, at, detail in waiting.pop(subject, ()):
             claims = [n for n, row in enumerate(rows, start) if row[RECORD] == record and set(at) & set(json.loads(row[LOCATOR]))]
             found.append((kind, predicate, detail | {"claims": claims}))
+        for row, target in differ:                      # 정렬한 뒤의 번호
+            found.append(("lint", "product_status", {"claims": [start + next(n for n, x in enumerate(rows) if x is row)], "record_id": row[RECORD],
+                          "rule": "KODA-PRODUCT", "locator": json.loads(row[LOCATOR]), "message": f"대응표는 {row[OBJECT]}, 규칙 KISA-PRODUCT는 {target}"}))
         issues += [(subject, *issue) for issue in found]
         for row in rows:
             if row[OBJECT] and row[PREDICATE] in ("product_status", "fixed_in") and row[ASSERTER][:4] in ("cna:", "adp:", "kisa"):
@@ -369,7 +502,7 @@ def product_names(target):
 class Merge:
     """정규화 결과 전체를 번호 붙이기 직전의 모양으로 만든다."""
 
-    def __init__(self, results, deny):
+    def __init__(self, results, deny, products=()):
         self.results = results
         self.records = {row[0]: row[1:] for row in rows_of(results, "record")}
         need(len(self.records) == sum(1 for _ in rows_of(results, "record")), "레코드 ID가 겹침")
@@ -397,6 +530,7 @@ class Merge:
         for ident, record in aliases:
             if record.partition(":")[2] in advisories:
                 self.identifiers.setdefault(ident, f"adv:{record.partition(':')[2]}")
+        self.identifiers |= {cpe: f"product:{item['id']}" for item in products for cpe in item["cpe"]}      # 대응표가 같은 제품으로 본 CPE
         self.lost_aliases = sorted({x for x, _ in aliases} - self.identifiers.keys())
         self.useless_deny = sorted(sorted(pair) for pair in deny if len({self.identifiers.get(x) for x in pair}) < 2
                                    or not any(pair == {a, b} for a, b, relation, _ in self.aliases if relation == "alias"))
@@ -479,7 +613,7 @@ def write_database(path, *args):
         return fill_database(db, *args)
 
 
-def fill_database(db, merge, buckets, snapshot, sources):
+def fill_database(db, merge, buckets, snapshot, sources, table):
     """표를 명세서 6절 순서로 채우고 건수와 이슈를 준다."""
     ddl = (normalize.SCHEMA.with_name("knowledge.sql")).read_text(encoding="utf-8")
     indexes = re.findall(r"^CREATE INDEX.*?;$", ddl, re.MULTILINE)
@@ -494,7 +628,8 @@ def fill_database(db, merge, buckets, snapshot, sources):
     upstream = dict(rows_of(merge.results, "upstream"))
     fill("source", sorted((name, x["publisher"], x["authority"], x["terms"]["license"], f"{x['terms']['notice']} ({x['terms']['url']})",
                            snapshot["inputs"][name]["dataDate"], upstream.get(name) or snapshot["inputs"][name].get("git", {}).get("commit")
-                           or snapshot["inputs"][name]["dataDate"]) for name, x in sources.items()))
+                           or snapshot["inputs"][name]["dataDate"]) for name, x in sources.items())
+         + [("curation", "KODA", "제품 이름과 식별자의 대응", "KODA 내부 자료", "KODA 제품 대응표", table["date"], table["date"])] * bool(table["products"]))
     files = {}
     for sha, *rest in sorted(rows_of(merge.results, "file")):
         files.setdefault(sha, rest)
@@ -532,7 +667,9 @@ def fill_database(db, merge, buckets, snapshot, sources):
     rows = sorted({(entity_n[entity], kind, predicate, normalize.dumps(detail)) for entity, kind, predicate, detail in issues})
     fill("issue", ((n, *row) for n, row in enumerate(rows, 1)))
     names.update((versions.name_key(name), entity) for entity in merge.entities for name in product_names(entity))
-    fill("name_index", sorted((key, entity_n[entity]) for key, entity in names if key))
+    names.update((versions.name_key(name), f"product:{item['id']}") for item in table["products"] for name in (item["name"], *item["names"]))
+    # 대응표에 든 CPE의 이름은 대응표 제품을 가리킨다
+    fill("name_index", sorted({(key, entity_n[merge.identifiers.get(entity, entity)]) for key, entity in names if key}))
     db.execute("INSERT INTO name_fts SELECT key, entity FROM name_index ORDER BY key, entity")
     for index in indexes:
         db.execute(index)
@@ -741,6 +878,7 @@ def compute(root, snapshot, folder, work, report, *, workers=WORKERS, backwards=
     """스냅숏의 입력만 읽어 folder/knowledge.db를 만들고 검사한다. 시각과 환경에 기대지 않는다."""
     sources = load_sources(root)
     need(file_hashes(root, ["curation"]) == snapshot["curation"], "curation/ 파일이 스냅숏과 다름")
+    table = load_products(root)
     inputs = normalize.Inputs(root, snapshot, sources, work)
     unpack_cves(inputs)
     jobs = [("git", (inputs.store.raw / "git" / name, entry["git"]["commit"], entry["git"]["tree"]))
@@ -751,11 +889,14 @@ def compute(root, snapshot, folder, work, report, *, workers=WORKERS, backwards=
     with pool() as first:
         results = [x for x in first.map(first_stage, jobs[::-1] if backwards else jobs) if x]
     (work / "cves.zip").unlink()
-    merge = Merge(results, load_deny(root))
+    if table["products"]:
+        results.append(read_products(root, table, snapshot["curation"]["curation/products.json"], work))
+    merge = Merge(results, load_deny(root), table["products"])
+    check_originals(table, merge.records)
     inactive = frozenset(ident for ident, state in merge.states.items() if state != "active")
     path = folder / "knowledge.db"
-    with pool(start_worker, (inactive,)) as second:
-        database = write_database(path, merge, second.map(merge_bucket, [job for _, job in merge.jobs()]), snapshot, sources)
+    with pool(start_worker, (inactive, name_table(table))) as second:
+        database = write_database(path, merge, second.map(merge_bucket, [job for _, job in merge.jobs()]), snapshot, sources, table)
         logical, refs = logical_hash(path, database["tables"], second.map)
     with contextlib.closing(sqlite3.connect(path)) as db, db:
         db.execute("INSERT INTO meta VALUES('logical_hash', ?)", (logical,))
@@ -764,6 +905,8 @@ def compute(root, snapshot, folder, work, report, *, workers=WORKERS, backwards=
         count.update(result["count"])
     check_database(path, merge, refs, report)
     check_counts(count, snapshot, merge, database, report)
+    if table["products"]:
+        check_products(path, table, report)
     lost = [{"record_id": row[0], "reason": row[1], "file": row[2], "locator": row[3], "related_ids": row[4]} for row in merge.quarantine]
     counts = {name: {"input": count[f"입력 {name}"], "normalized": count[f"정규 {name}"], "quarantined": count[f"격리 {name}"],
                      "excluded": sum(n for key, n in count.items() if key.startswith(f"제외레코드 {name} "))} for name in snapshot["inputs"]}

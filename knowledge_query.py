@@ -73,8 +73,10 @@ FROM entity e JOIN claim k ON k.subject = e.n AND k.predicate = 'hasNotice' JOIN
 WHERE e.id GLOB 'adv:KISA-*' ORDER BY c.n;
 """
 BY_PRODUCT = """\
+WITH p AS (SELECT n FROM entity WHERE id = :product UNION SELECT entity FROM identifier WHERE value = :product),
+     t AS (SELECT n FROM p UNION SELECT e.n FROM p JOIN identifier i ON i.entity = p.n JOIN entity e ON e.id = i.value)  -- 대응표 제품이면 그 CPE도
 SELECT DISTINCT s.id AS subject FROM claim c JOIN entity s ON s.n = c.subject
-WHERE c.object = (SELECT n FROM entity WHERE id = :product)
+WHERE c.object IN (SELECT n FROM t)
   AND c.predicate IN ('product_status', 'fixed_in', 'informational', 'affects', 'doesNotAffect', 'fixedIn', 'underInvestigationFor')
 ORDER BY s.id;
 """
@@ -175,7 +177,9 @@ def loose(text):
 
 
 def product_names(product):
-    """제품 ID(PURL이나 CPE)의 이름들."""
+    """제품 ID(PURL이나 CPE)의 이름들. 대응표 제품의 이름은 자료에 따로 있다."""
+    if product.startswith("product:"):
+        return set()
     if product.startswith("cpe:"):
         return {re.sub(r"\\(.)", r"\1", re.split(r"(?<!\\):", product)[4])}
     _, namespace, name, _, _ = versions.split_purl(product.partition(":")[2])
@@ -266,7 +270,7 @@ def classify(build, text):
         return "package", text
     upper = text.upper()
     standard = "GHSA" + text[4:].lower() if upper.startswith("GHSA-") else upper
-    if build.run("SELECT 1 FROM identifier WHERE value = :id", id=text):
+    if build.run("SELECT 1 FROM identifier i JOIN entity e ON e.n = i.entity WHERE value = :id AND kind <> 'product'", id=text):
         return "id", text
     if ID_FORMS.fullmatch(standard):
         return "id", standard
@@ -333,7 +337,9 @@ def by_package(build, text):
 def by_name(build, text):
     key = versions.name_key(text)
     linked, named = build.run(BY_NAME, key=key, limit=-1), build.run(BY_NAMED, key=key, limit=-1)
-    exact = [row for row in linked + named if row["name"] == key]
+    exact = [row for row in linked if row["name"] == key]
+    if len(exact) != 1 or not exact[0]["entity_id"].startswith("product:"):      # 대응표는 이름만 적힌 진술까지 이미 이었다
+        exact += [row for row in named if row["name"] == key]
     # CVE도 제품 표도 없는 공지는 제목으로만 찾을 수 있다. 제목에서 제품을 정하지는 않는다(설계서 8.7절 7번)
     written = [claim | {"via": "self"} for claim in build.claims(NOTICES, key=key)
                if claim.pop("in_table") or key.replace(" ", "") in versions.name_key(claim["value"]["title"]).replace(" ", "")]
@@ -343,9 +349,14 @@ def by_name(build, text):
         row = exact[0]
         if "entity_id" in row:
             product, claims, about = row["entity_id"], {}, {}
+            if product.startswith("product:"):
+                out["product"] = table_product(build, product)
+            same = {product, *out.get("product", {}).get("ids", ())}
             for ident in subjects_of(build, product):
                 rows = build.claims(BY_ID, id=ident)
-                claims[ident], about[ident] = [claim for claim in rows if claim["object"] == product or claim["predicate"] == "hasNotice"], notices(rows)
+                named_here = {claim["subject"] for claim in rows if claim["asserter"] == "koda-curation" and claim["object"] == product}
+                claims[ident], about[ident] = [claim for claim in rows if claim["object"] in same or claim["predicate"] == "hasNotice" or (
+                    claim["subject"] in named_here and not claim["object"] and claim["predicate"] in ("product_status", "fixed_in"))], notices(rows)
         else:
             claims, about = defaultdict(list), {}
             for claim in build.claims(NAMED_CLAIMS, name=row["name"], vendor=row["vendor"]):
@@ -356,6 +367,13 @@ def by_name(build, text):
         out |= {"exact": row, "subjects": [{"id": ident, "claims": found, "issues": build.issues(ident),
              "notices": about.get(ident) or notices([claim | {"via": "self"} for claim in found])} for ident, found in sorted(claims.items())]}
     return out
+
+
+def table_product(build, product):
+    """대응표 항목의 이름, 사람이 검토했는지, 같은 제품으로 본 CPE."""
+    entry, = build.claims("SELECT c.* FROM claim_row c WHERE subject = :id AND predicate = 'catalogEntry'", id=product)
+    return {"id": product, "name": entry["value"]["name"], "reviewed": entry["value"]["status"] == "reviewed", "record_id": entry["record_id"],
+            "ids": [row["value"] for row in build.run("SELECT value FROM identifier i JOIN entity e ON e.n = i.entity WHERE e.id = :id ORDER BY value", id=product)]}
 
 
 def notices(claims):
@@ -390,14 +408,16 @@ def strange_text(claims):
 
 
 def mark(claim):
-    return (f" [{GONE[claim['state']]}]" if claim["state"] in GONE else "") + (" [이름을 규칙으로 이음]" if "KISA-PRODUCT" in claim["derivation"] else "")
+    return (f" [{GONE[claim['state']]}]" if claim["state"] in GONE else "") + (
+        " [이름을 규칙으로 이음]" if "KISA-PRODUCT" in claim["derivation"] else " [이름을 대응표로 이음]" if "KODA-PRODUCT" in claim["derivation"] else "")
 
 
 def product_label(claim):
     product = claim["value"].get("product")
     if claim["object"]:
         label = claim["object"].removeprefix("purl:")
-        return f"{label} ({product['name']})" if claim["asserter"] == "kisa" and product and product.get("name") else label
+        written = claim["asserter"] == "kisa" or label.startswith("product:")
+        return f"{label} ({product['name']})" if written and product and product.get("name") else label
     if not product:
         return "원문에 제품 표기 없음"
     name = " / ".join(product[key] for key in ("vendor", "name", "packageName") if product.get(key))
@@ -657,11 +677,23 @@ def show_name(build, found):
     if not found["found"]:
         yield "  이 자료에 없음(영향 없음이라는 뜻이 아님)"
         return
-    yield from section(f"식별자가 있는 제품 {len(found['linked'])}개", cut(f"{row['name']} → {row['entity_id'].removeprefix('purl:')}" for row in found["linked"]))
+    table = defaultdict(list)
+    for row in found["linked"]:
+        if row["entity_id"].startswith("product:"):
+            table[row["entity_id"]].append(row["name"])
+    yield from section(f"대응표에 있는 제품 {len(table)}개", [f"{product} ← {', '.join(cut(names, 5))}" for product, names in sorted(table.items())])
+    linked = [row for row in found["linked"] if row["entity_id"] not in table]
+    yield from section(f"식별자가 있는 제품 {len(linked)}개", cut(f"{row['name']} → {row['entity_id'].removeprefix('purl:')}" for row in linked))
     yield from section(f"이름만 있음 {len(found['named'])}개", cut(
         f"{row['name']}{' / ' + row['vendor'] if row['vendor'] else ''} (레코드 {row['records']}건)" for row in found["named"]))
     yield from section(f"제목이나 제품 표에 이 글자가 있는 KISA 공지 {len(found['notices'])}건", list(notice_lines(found["notices"])))
-    versioned = {claim["record_id"] for subject in found["subjects"] or () for claim in subject["claims"] if claim["predicate"] != "hasNotice"}
+    if product := found.get("product"):
+        yield (f"  {product['name']}({product['id']})의 자료: KODA 대응표로 모음, {'사람이 검토함' if product['reviewed'] else '사람이 검토하기 전'}"
+               + (f". 같은 제품으로 본 식별자 {', '.join(product['ids'])}" if product["ids"] else ""))
+        if not found["subjects"]:
+            yield "  이 제품에 대한 주장 없음(영향 없음이라는 뜻이 아님)"
+    versioned = {claim["record_id"] for subject in found["subjects"] or () for claim in subject["claims"]
+                 if claim["predicate"] != "hasNotice" and claim["asserter"] != "koda-curation"}
     for subject in found["subjects"] or ():
         yield f"  {subject['id']}"
         rows = [claim for claim in subject["claims"] if claim["predicate"] != "hasNotice"]
