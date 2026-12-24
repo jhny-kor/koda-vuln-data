@@ -15,7 +15,7 @@ from pathlib import Path
 import collect
 import knowledge_query as kq
 import knowledge_versions as kv
-from test_build import BRACE, HERE, NOW, TABLE, Base
+from test_build import BRACE, HERE, NOW, TABLE, TANGLED, Base, tangled
 
 LOG4J = "pkg:maven/org.apache.logging.log4j/log4j-core"
 XORG = "pkg:deb/debian/xorg-server@2:21.1.7-3+deb12u{}?distro=debian-12"
@@ -337,15 +337,55 @@ class TableQueryTest(Base):
         self.assertIn("KISA-B0000302-4", text)
         self.assertEqual([x["id"] for x in kq.find(self.build, "서버 제품")["subjects"]], ["CVE-2026-2001", "KISA-B0000302-4"])
 
-    def test_identifier_of_a_table_product_is_not_an_id(self):
-        self.assertEqual(kq.classify(self.build, "cpe:2.3:a:apache:log4j")[0], "name")
+    def test_product_ids(self):
+        self.assertEqual(kq.classify(self.build, "CPE:2.3:a:Apache:log4j"), ("product", "cpe:2.3:a:apache:log4j"))
         for product in ("product:log4j", "cpe:2.3:a:apache:log4j"):                             # 어느 쪽으로 찾아도 같은 취약점
             self.assertEqual(kq.subjects_of(self.build, product), ["CVE-2021-44228"])
+            text = "\n".join(kq.show_product(self.build, kq.find(self.build, product)))
+            self.assertIn(f"{product} — 제품으로 찾음: {product}\n  로그포제이(product:log4j)의 자료: KODA 대응표로 모음, 사람이 검토함", text)
+            self.assertIn("2.15.0 미만", text)
+        found = kq.find(self.build, "cpe:2.3:a:v:p:1.0\\:x:*:*:*:*:*:*:*")                      # 대응표에 없는 제품, CPE 이름 전체
+        self.assertEqual((found["product_id"], found["version_ignored"], "product" in found, [x["id"] for x in found["subjects"]]),
+                         ("cpe:2.3:a:v:p", True, False, ["CVE-2026-2002"]))
+        self.assertIn("버전은 보지 않음", next(kq.show_product(self.build, found)))
+        for missing in ("product:none", "cpe:2.3:a:none:none"):
+            found = kq.find(self.build, missing)
+            self.assertFalse(found["found"])
+            self.assertIn("  이 자료에 없음(영향 없음이라는 뜻이 아님)", list(kq.show_product(self.build, found)))
 
     def test_packages_do_not_change(self):
         found = {x["id"]: x for x in kq.by_package(self.build, f"{LOG4J}@2.14.0")["vulnerabilities"]}["CVE-2021-44228"]
         self.assertEqual((found["result"], {unit["asserter"] for unit in found["units"]}), ("affected", {"github"}))
         self.assertIn(("kisa", "product:log4j"), found["unused"])
+
+
+class TangledTableQueryTest(Base):
+    table, prepare = TANGLED, staticmethod(tangled)
+
+    def setUp(self):
+        self.build = kq.Build(self.folder, NOW)
+        self.addCleanup(self.build.close)
+
+    def test_the_table_does_not_say_that_no_fix_exists(self):
+        """대응표가 번호로 이은 공지: 해결 버전이 본문에 있을 수 있으므로 "적은 출처 없음"이라고 하지 않는다."""
+        text = "\n".join(kq.show_id(self.build, kq.find(self.build, "KISA-B0000302-12")))
+        self.assertIn("product:log4j (로그포제이): 버전 표기 없음 — KODA 대응표", text)
+        self.assertNotIn("해결 버전", text)
+        self.assertIn("해결 버전을 적은 출처 없음", "\n".join(kq.show_id(self.build, kq.find(self.build, "CVE-2026-3004"))))      # 여기는 CNA와 NVD가 말했다
+
+    def test_everything_the_original_says_is_shown(self):
+        found = kq.find(self.build, "Apache Log4j2")            # 같은 이름의 CPE가 따로 있어도 대응표의 제품을 보인다
+        self.assertEqual(found["exact"]["entity_id"], "product:log4j")
+        self.assertEqual([x["id"] for x in found["subjects"]], ["CVE-2021-44228", "CVE-2026-3004", "KISA-B0000302-10", "KISA-B0000302-12"])
+        text = "\n".join(kq.show_name(self.build, found))
+        self.assertIn("cpe:2.3:a:other:apache_log4j2: 3.0 미만 영향 — NVD", text)              # 번호로 이은 CVE는 다른 제품의 진술도 보인다
+        self.assertIn("공지 2026-01-02 KISA-B0000302-12 본문만 있는 공지", text)
+        self.assertEqual(text.count("영향·해결 버전으로 읽은 칸이 없음"), 1)                       # 공지 12
+
+    def test_kisa_lines_are_never_cut(self):
+        claims = [({"asserter": who}, f"{who} {n}") for who, count in (("kisa", 30), ("nist-nvd", 25)) for n in range(count)]
+        lines = kq.cut_but_kisa(claims)
+        self.assertEqual((len(lines), sum(x.startswith("kisa ") for x in lines), lines[20]), (51, 30, "… 5건 줄임(--json으로 모두 보기)"))
 
 
 class SummaryTest(unittest.TestCase):

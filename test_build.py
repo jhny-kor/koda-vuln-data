@@ -147,6 +147,27 @@ TABLE = [entry("log4j", "로그포제이", ["Apache Log4j", "Apache Log4j2"], ["
                reviewedBy="r", reviewed="2026-12-24"),
          entry("hancom", "한컴오피스", ["한컴오피스 2022"], evidence="KISA-B0000133-2"),
          entry("server", "서버 제품", ["p"], about=["KISA-B0000302-4", "CVE-2026-2001"], vendors=["다른 회사"], evidence="KISA-B0000302-4")]
+ASF, NA = "Apache Software Foundation", {"vendor": "n/a", "product": "n/a"}
+
+
+def tangled(mini):
+    """대응표가 잇거나 잇지 말아야 하는 여러 모양의 원문을 더한다. 표는 TANGLED."""
+    more = [cve("CVE-2021-40000", {"vendor": "v", "product": "q"}),
+            cve("CVE-2026-3001", {"vendor": ASF, "product": "Apache Log4j", "cpes": ["cpe:2.3:a:other:thing:1.0:*:*:*:*:*:*:*"]}),      # 식별자가 있다
+            cve("CVE-2026-3002", {"product": "Apache Log4j"}),                                                                      # 공급자가 없다
+            *(cve(f"CVE-2026-300{n}", NA, *[{"vendor": "딴 회사", "product": "Apache Log4j3"}] * (n == 4), descriptions=[{"lang": "en", "value": f"An issue in {text} allows x."}])
+              for n, text in ((3, "Apache  LOG4J 1.x"), (4, "Apache Log4j"), (5, "xApache Log4jx")))]
+    mini.cvelist(CVES | {x["cveMetadata"]["cveId"]: x for x in more})
+    mini.nvd([*NVDS, *(nvd(x["cveMetadata"]["cveId"]) for x in more if x["cveMetadata"]["cveId"] != "CVE-2026-3004"),
+              nvd("CVE-2026-3004", {"nodes": [matches("a:other:apache_log4j2", versionEndExcluding="3.0")]})])
+    mini.kisa(NOTICES | {
+        "B0000302/10": ("제조사를 적은 공지", notice(["제조사", "제품", "영향 버전"], ["딴 회사", "Apache Log4j", "1.0 이하"], [ASF, "Apache Log4j2", "2.0 이하"]), []),
+        "B0000302/11": ("제품만 적은 공지", notice(["제품"], ["Apache Log4j2"]), []), "B0000302/12": ("본문만 있는 공지", notice(["x"]), []),
+        "B0000302/13": ("로그포제이 안내", notice(["x"], body="<p>CVE-2021-44228</p>"), []), "B0000302/14": ("로그포제이 다른 안내", notice(["x"]), []),
+        "B0000302/15": ("CVE로 이어진 공지", notice(["CVE ID", "제품"], ["CVE-2021-44228", "Apache Log4j3"]), [])})
+
+
+TANGLED = [entry("log4j", "로그포제이", ["Apache Log4j", "Apache Log4j2", "Apache Log4j3"], ["cpe:2.3:a:apache:log4j"], ["KISA-B0000302-12", "CVE-2026-3004"], [ASF])]
 
 
 # ── 저장소 ────────────────────────────────────────────
@@ -267,12 +288,15 @@ class Mini:
 
 class Base(unittest.TestCase):
     table = None                                        # 대응표를 넣은 빌드로 시험할 때
+    prepare = staticmethod(lambda mini: None)
 
     @classmethod
     def setUpClass(cls):
         folder = tempfile.TemporaryDirectory()
         cls.addClassCleanup(folder.cleanup)
         cls.mini = Mini(folder.name)
+        with cls.mini.store.lock():
+            cls.prepare(cls.mini)
         if cls.table:
             cls.mini.table(cls.table)
         cls.folder = cls.mini.build()
@@ -414,8 +438,32 @@ class TableTest(Base):
         self.assertEqual(seen["사람이 검토하지 않은 대응표 항목"]["items"], ["hancom", "server"])
         self.assertEqual(seen["대응표 제품을 직접 가리키는 취약점과 공지"]["observed"], {"product:hancom": 1, "product:log4j": 1, "product:server": 2})
         self.assertEqual({ident: x["items"] for ident, x in seen.items() if ident.startswith("대응표 후보")}, {
-            "대응표 후보: 표의 이름이 들어 있지만 이어지지 않은 제품 이름": [["p", "v"], ["v p", ""]],
-            "대응표 후보: 제목에 표의 이름이나 공급자가 있지만 이어지지 않은 KISA 공지": []})
+            "대응표 후보: 표의 이름이나 공급자가 있지만 이어지지 않은 제품 이름": [["p", "v"], ["v p", ""]],
+            "대응표 후보: 제목에 표의 이름이나 공급자가 있지만 이어지지 않은 KISA 공지": [],
+            "대응표 후보: 제목이나 설명에 표의 이름이나 공급자가 있지만 이어지지 않은 CVE": []})
+
+
+class TangledTableTest(Base):
+    table, prepare = TANGLED, staticmethod(tangled)
+
+    def test_only_what_the_original_says_is_linked(self):
+        rows = dict(self.rows("SELECT subject || ' ' || (value ->> '$.product.name'), object FROM claim_row WHERE predicate = 'product_status' "
+                              "AND (subject LIKE 'vuln:CVE-2026-300%' AND asserter LIKE 'cna:%' OR subject = 'adv:KISA-B0000302-10') ORDER BY n"))
+        self.assertEqual(rows, {
+            "vuln:CVE-2026-3001 Apache Log4j": "cpe:2.3:a:other:thing",         # 출처가 적은 식별자는 바꾸지 않는다
+            "vuln:CVE-2026-3002 Apache Log4j": None,                            # 공급자가 없어도 되는 것은 KISA뿐이다
+            "vuln:CVE-2026-3003 n/a": None, "vuln:CVE-2026-3004 n/a": None, "vuln:CVE-2026-3005 n/a": None,
+            "vuln:CVE-2026-3004 Apache Log4j3": None,                           # 공급자가 다르다
+            "adv:KISA-B0000302-10 Apache Log4j": None, "adv:KISA-B0000302-10 Apache Log4j2": "product:log4j"})       # 제조사 칸이 다르면 잇지 않는다
+
+    def test_what_was_not_linked_is_reported(self):
+        seen = {ident.removeprefix("대응표 후보: "): x["items"] for (ident, source), x in self.report.items()
+                if source == "curation" and ident.startswith("대응표 후보")}
+        self.assertEqual(seen, {
+            "표의 이름이나 공급자가 있지만 이어지지 않은 제품 이름": [
+                ["apache log4j", ""], ["apache log4j2", ""], ["apache log4j3", "딴 회사"]],       # 3002, 공지 11, 3004. 공지 15는 CVE로 닿는다
+            "제목에 표의 이름이나 공급자가 있지만 이어지지 않은 KISA 공지": [["KISA-B0000302-14", "로그포제이 다른 안내"]],     # 13은 이어진 CVE를 언급한다
+            "제목이나 설명에 표의 이름이나 공급자가 있지만 이어지지 않은 CVE": ["CVE-2026-3003"]})
 
 
 class RefusalTest(unittest.TestCase):
@@ -573,13 +621,15 @@ class RefusalTest(unittest.TestCase):
                 ([good | {"evidence": [{"id": "KISA-B0000133-1", "sha256": "0"}]}], "항목이 틀림"), ([good | {"names": [" "]}], "항목이 틀림"),
                 ([good | {"id": "Log4j"}], "항목이 틀림"), ([good | {"cpe": ["cpe:2.3:a:Apache:log4j"]}], "항목이 틀림"), ([good | {"cpe": ["cpe:2.3:a:apache"]}], "항목이 틀림"),
                 ([good | {"about": ["KISA-1"]}], "항목이 틀림"), ([good | {"reviewed": None}], "항목이 틀림"),
+                *(([good | change], "항목이 틀림") for change in (
+                    {"reviewed": "아직"}, {"reviewed": "2026-02-30"}, {"reviewedBy": "-"}, {"reviewedBy": 1}, {"note": 1}, {"about": ["CVE-2026-2001"] * 2})),
                 ([good, other | {"id": "log4j"}], "겹침: log4j"), ([good, other | {"cpe": good["cpe"]}], "겹침: cpe:2.3:a:apache:log4j"),
                 ([good, other | {"names": ["APACHE  log4j"]}], "겹침: ('이름', 'apache log4j')"), ({}, "모양이 틀림")):
             self.mini.table(products, commit=False)
             with self.assertRaises(collect.Fail) as caught:
                 kb.load_products(self.mini.root)
             self.assertIn(text, str(caught.exception))
-        for more in ({"version": 2}, {"date": "어제"}, {"x": 1}):
+        for more in ({"version": 2}, {"date": "어제"}, {"date": "2026-13-01"}, {"date": 1}, {"x": 1}):
             self.mini.table([good], commit=False, **more)
             self.assertRaisesRegex(collect.Fail, "모양이 틀림", kb.load_products, self.mini.root)
         self.mini.table([good | {"id": "Log4j"}])
@@ -590,6 +640,7 @@ class RefusalTest(unittest.TestCase):
 
     def test_table_and_rule_disagree_and_things_to_look_at(self):
         """대응표가 이기고 이슈를 남긴다. 근거가 바뀌거나 CPE가 자료에 없으면 멈추지 않고 보고한다."""
+        tangled(self.mini)                              # 같은 묶음의 앞쪽에 다른 주어가 있어야 이슈의 주장 번호를 제대로 시험한다
         self.mini.table([TABLE[0] | {"cpe": ["cpe:2.3:a:apache:log4j_core"], "about": ["CVE-2026-1002"], "evidence": [{"id": "KISA-B0000133-1", "sha256": "0" * 64}]},
                          entry("hancom", "한컴오피스", evidence="KISA-B0000133-2")])
         folder = self.mini.build()
@@ -602,8 +653,8 @@ class RefusalTest(unittest.TestCase):
         seen = {x["id"]: x["items"] for x in json.loads((folder / "validation-report.json").read_text())["checks"] if x["source"] == "curation"}
         self.assertEqual((seen["대응표를 만든 뒤 바뀐 근거 공지"], seen["자료에 없는 대응표의 CPE"], seen["철회되거나 삭제된 원문을 가리키는 대응표 항목"]),
                          ([["log4j", "KISA-B0000133-1"]], ["cpe:2.3:a:apache:log4j_core"], [["log4j", "CVE-2026-1002"]]))
-        self.assertEqual(seen["대응표 후보: 제목에 표의 이름이나 공급자가 있지만 이어지지 않은 KISA 공지"], [["KISA-B0000133-2", "한컴오피스 보안 업데이트 권고"]])
-        self.assertEqual(seen["대응표 후보: 표의 이름이 들어 있지만 이어지지 않은 제품 이름"], [["한컴오피스 2022", ""]])
+        self.assertIn(["KISA-B0000133-2", "한컴오피스 보안 업데이트 권고"], seen["대응표 후보: 제목에 표의 이름이나 공급자가 있지만 이어지지 않은 KISA 공지"])
+        self.assertIn(["한컴오피스 2022", ""], seen["대응표 후보: 표의 이름이나 공급자가 있지만 이어지지 않은 제품 이름"])
         kb.rebuild(self.mini.root, folder)
 
     def test_files_git_ignores_do_not_change_the_code(self):

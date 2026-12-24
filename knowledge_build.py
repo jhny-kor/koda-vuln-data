@@ -25,7 +25,7 @@ import zipfile
 from collections import Counter, defaultdict
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from concurrent.futures.process import BrokenProcessPool
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from math import ceil
 from pathlib import Path
 
@@ -115,6 +115,14 @@ def load_deny(root):
 
 PRODUCT_FIELDS = {"id", "name", "names", "vendors", "cpe", "about", "evidence", "reviewedBy", "reviewed"}
 ORIGINAL = re.compile(r"KISA-B[0-9]{7}-[0-9]{1,12}|CVE-[0-9]{4}-[0-9]{4,19}")
+MAKER = ("제조사", "제조사명")                            # 공급자를 적은 KISA 표의 머리글
+
+
+def is_date(text):
+    try:
+        return str(date.fromisoformat(text)) == text
+    except (TypeError, ValueError):
+        return False
 
 
 def load_products(root):
@@ -124,19 +132,21 @@ def load_products(root):
         return {"date": None, "products": []}
     table = json.loads(path.read_text(encoding="utf-8"))
     need(isinstance(table, dict) and table.keys() == {"version", "date", "products"} and table["version"] == 1
-         and isinstance(table["date"], str) and re.fullmatch(r"\d{4}-\d\d-\d\d", table["date"]) and isinstance(table["products"], list), "products.json의 모양이 틀림")
+         and is_date(table["date"]) and isinstance(table["products"], list), "products.json의 모양이 틀림")
     texts = lambda value: isinstance(value, list) and all(isinstance(x, str) and versions.name_key(x) for x in value)
     owners = {}
     for item in table["products"]:
         need(isinstance(item, dict) and PRODUCT_FIELDS <= item.keys() <= PRODUCT_FIELDS | {"note"}, f"products.json 항목의 칸이 틀림: {item}")
         need(isinstance(item["id"], str) and re.fullmatch(r"[a-z0-9]+(-[a-z0-9]+)*", item["id"]) and texts([item["name"]])
              and all(texts(item[field]) for field in ("names", "vendors", "cpe", "about")) and all(ORIGINAL.fullmatch(x) for x in item["about"])
+             and len(set(item["about"])) == len(item["about"]) and isinstance(item.get("note", ""), str)
              and all(x == x.lower() and len(parts := normalize.split_cpe(x)) == 5 and parts[:2] == ["cpe", "2.3"] and parts[2] in ("a", "h", "o")
                      for x in item["cpe"])
              and isinstance(item["evidence"], list) and item["evidence"] and all(
                  isinstance(x, dict) and x.keys() == {"id", "sha256"} and all(isinstance(v, str) for v in x.values()) and x["id"].startswith("KISA-")
                  and ORIGINAL.fullmatch(x["id"]) and re.fullmatch("[0-9a-f]{64}", x["sha256"]) for x in item["evidence"])
-             and (item["reviewedBy"] is None and item["reviewed"] is None or texts([item["reviewedBy"], item["reviewed"]])), f"products.json 항목이 틀림: {item}")
+             and (item["reviewedBy"] is None and item["reviewed"] is None
+                  or isinstance(item["reviewedBy"], str) and re.search(r"\w", item["reviewedBy"]) and is_date(item["reviewed"])), f"products.json 항목이 틀림: {item}")
         for key in {item["id"], *item["cpe"], *(("이름", versions.name_key(x)) for x in (item["name"], *item["names"]))}:
             need(owners.setdefault(key, item) is item, f"products.json의 두 제품에 겹침: {key}")
     return table
@@ -188,8 +198,10 @@ def link_products(rows):
         ruled = row[DERIVATION].endswith("+KISA-PRODUCT")
         if row[PREDICATE] not in ("product_status", "fixed_in") or row[OBJECT] and not ruled:
             continue
-        product = json.loads(row[VALUE])["product"] or {}
-        if found := table_owner(product.get("name"), product.get("vendor"), row[ASSERTER]):
+        value = json.loads(row[VALUE])
+        product = value["product"] or {}
+        vendor = product.get("vendor") or next((x["text"] for x in value.get("context", ()) if x["header"] in MAKER), None)
+        if found := table_owner(product.get("name"), vendor, row[ASSERTER]):
             if ruled and row[OBJECT] not in found[2]:
                 differ.append((row, row[OBJECT]))
             before = row[DERIVATION].removesuffix("+KISA-PRODUCT")
@@ -204,8 +216,30 @@ def check_originals(table, records):
             need(original(ident) in records, f"대응표 {item['id']}: 자료에 없는 원문 {ident}")
 
 
-def check_products(path, table, report):
-    """대응표에서 사람이 다시 볼 것(설계서 10.4절). 빌드를 막지 않는다."""
+def spot(table):
+    """이름 키에 대응표의 이름이나 공급자가 있는지 보는 함수. 로마자 낱말의 가운데는 보지 않는다."""
+    keys = {versions.name_key(x) for item in table["products"] for x in (item["name"], *item["names"], *item["vendors"])}
+    pattern = re.compile("|".join(rf"(?<![a-z0-9]){re.escape(x)}(?![a-z0-9])" for x in keys))
+    return lambda text: any(x in text for x in keys) and pattern.search(text)       # 정규식만 쓰면 전체 CVE에서 오래 걸린다
+
+
+def search_cves(path, part, parts, table):
+    """제목이나 설명에 대응표의 이름이나 공급자가 있는 CVE. 제품 칸이 n/a인 CVE는 여기서만 찾을 수 있다."""
+    named, found = spot(table), []
+    with zipfile.ZipFile(path) as archive:
+        for name in sorted(archive.namelist())[part::parts]:
+            ident = name.rpartition("/")[2].removesuffix(".json")
+            if not ORIGINAL.fullmatch(ident):
+                continue
+            boxes = json.loads(archive.read(name))["containers"]
+            for box in (boxes["cna"], *boxes.get("adp", ())):
+                if named(versions.name_key(" ".join([box.get("title") or "", *(x["value"] for x in box.get("descriptions", ()))]))):
+                    found.append(ident)
+    return found
+
+
+def check_products(path, table, report, cves):
+    """대응표에서 사람이 다시 볼 것(설계서 10.4절). 빌드를 막지 않는다. cves: search_cves의 결과."""
     with contextlib.closing(read_only(path)) as db:
         linked = dict(db.execute("SELECT o.id, count(DISTINCT c.subject) FROM claim c JOIN entity o ON o.n = c.object WHERE o.id LIKE 'product:%' GROUP BY o.id"))
         report.add("대응표 제품을 직접 가리키는 취약점과 공지", linked, None, None, "curation")
@@ -220,22 +254,27 @@ def check_products(path, table, report):
         report.add("철회되거나 삭제된 원문을 가리키는 대응표 항목", len(gone), None, None, "curation", gone)
         lost = [cpe for item in table["products"] for cpe in item["cpe"] if not db.execute("SELECT 1 FROM entity WHERE id = ?", (cpe,)).fetchone()]
         report.add("자료에 없는 대응표의 CPE", len(lost), None, None, "curation", lost)
-        # 새 공지가 다른 표기를 쓰면 이어지지 않는다. 이름이나 공급자가 보이는데 잇지 못한 것을 후보로 적는다
-        keys = lambda *fields: {versions.name_key(x) for item in table["products"] for field in fields for x in ([item[field]] if field == "name" else item[field])}
-        spot = lambda words: re.compile("|".join(rf"(?<![a-z0-9]){re.escape(x)}(?![a-z0-9])" for x in sorted(words, key=len, reverse=True)))
-        names, known = spot(keys("name", "names")), name_table(table)
-        loose = [[name, vendor] for name, vendor in db.execute("SELECT DISTINCT name_key, vendor_key FROM named_product ORDER BY 1, 2")
-                 if names.search(name) and not (name in known and (not vendor or vendor in known[name][1]))]
-        report.add("대응표 후보: 표의 이름이 들어 있지만 이어지지 않은 제품 이름", len(loose), None, None, "curation", loose)
-        words = spot(keys("name", "names", "vendors"))
-        notices = [[ident[4:], title] for ident, title in db.execute("""
+        # 새 원문이 다른 표기를 쓰면 이어지지 않는다. 이름이나 공급자가 보이는데 잇지 못한 것을 후보로 적는다
+        named, known = spot(table), name_table(table)
+        linked = {ident for ident, in db.execute("""
             WITH t AS (SELECT n FROM entity WHERE id LIKE 'product:%' UNION SELECT c.n FROM identifier i JOIN entity c ON c.id = i.value WHERE i.value LIKE 'cpe:%'),
-                 s AS (SELECT DISTINCT subject AS n FROM claim WHERE object IN (SELECT n FROM t))
-            SELECT e.id, h.value ->> 'title' FROM entity e JOIN claim h ON h.subject = e.n AND h.predicate = 'hasNotice'
-            WHERE e.id GLOB 'adv:KISA-*' AND e.n NOT IN (SELECT n FROM s) AND NOT EXISTS (
-                SELECT 1 FROM claim d WHERE d.subject = e.n AND d.predicate IN ('describes', 'mentions') AND d.object IN (SELECT n FROM s)) ORDER BY e.id""")
-                   if words.search(versions.name_key(title))]
+                 s AS (SELECT DISTINCT subject AS n FROM claim WHERE object IN (SELECT n FROM t)),
+                 d AS (SELECT n FROM s UNION SELECT object FROM claim WHERE predicate = 'describes' AND subject IN (SELECT n FROM s)
+                       UNION SELECT subject FROM claim WHERE predicate IN ('describes', 'mentions') AND object IN (SELECT n FROM s))
+            SELECT id FROM entity WHERE n IN (SELECT n FROM d)""")}
+        loose = [[name, vendor] for name, vendor in db.execute("SELECT DISTINCT name_key, vendor_key FROM named_product ORDER BY 1, 2")
+                 if named(f"{name} {vendor}") and (name not in known or db.execute("""
+                    SELECT 1 FROM named_product u WHERE name_key = ?1 AND vendor_key = ?2 AND NOT EXISTS (
+                        SELECT 1 FROM claim c JOIN entity s ON s.n = c.subject LEFT JOIN entity o ON o.n = c.object WHERE c.record = u.record
+                        AND (o.id = ?3 OR ?2 = '' AND s.id IN (SELECT value FROM json_each(?4))))""",      # 버전 칸이 없는 표라도 CVE로 이어졌으면 됐다
+                    (name, vendor, known[name][0], json.dumps(sorted(linked)))).fetchone())]
+        report.add("대응표 후보: 표의 이름이나 공급자가 있지만 이어지지 않은 제품 이름", len(loose), None, None, "curation", loose)
+        notices = [[ident[4:], title] for ident, title in db.execute("""
+            SELECT e.id, h.value ->> 'title' FROM entity e JOIN claim h ON h.subject = e.n AND h.predicate = 'hasNotice' WHERE e.id GLOB 'adv:KISA-*' ORDER BY e.id""")
+                   if ident not in linked and named(versions.name_key(title))]
         report.add("대응표 후보: 제목에 표의 이름이나 공급자가 있지만 이어지지 않은 KISA 공지", len(notices), None, None, "curation", notices)
+        cves = [ident for ident in sorted(set(cves)) if f"vuln:{ident}" not in linked]
+        report.add("대응표 후보: 제목이나 설명에 표의 이름이나 공급자가 있지만 이어지지 않은 CVE", len(cves), None, None, "curation", cves)
 
 
 def input_hash(entry):
@@ -871,7 +910,7 @@ def unpack_cves(inputs):
 
 def first_stage(job):
     kind, args = job
-    return check_git(*args) if kind == "git" else normalize.run(*args)
+    return {"git": check_git, "l1": normalize.run, "cves": search_cves}[kind](*args)
 
 
 def compute(root, snapshot, folder, work, report, *, workers=WORKERS, backwards=False):
@@ -887,7 +926,9 @@ def compute(root, snapshot, folder, work, report, *, workers=WORKERS, backwards=
     context = multiprocessing.get_context("spawn")
     pool = (lambda *args: Workers(workers, context, *args)) if workers else InProcess
     with pool() as first:
+        cves = first.map(first_stage, [("cves", (work / "cves.zip", n, WORKERS, table)) for n in range(WORKERS)] if table["products"] else [])
         results = [x for x in first.map(first_stage, jobs[::-1] if backwards else jobs) if x]
+        cves = [ident for part in cves for ident in part]
     (work / "cves.zip").unlink()
     if table["products"]:
         results.append(read_products(root, table, snapshot["curation"]["curation/products.json"], work))
@@ -906,7 +947,7 @@ def compute(root, snapshot, folder, work, report, *, workers=WORKERS, backwards=
     check_database(path, merge, refs, report)
     check_counts(count, snapshot, merge, database, report)
     if table["products"]:
-        check_products(path, table, report)
+        check_products(path, table, report, cves)
     lost = [{"record_id": row[0], "reason": row[1], "file": row[2], "locator": row[3], "related_ids": row[4]} for row in merge.quarantine]
     counts = {name: {"input": count[f"입력 {name}"], "normalized": count[f"정규 {name}"], "quarantined": count[f"격리 {name}"],
                      "excluded": sum(n for key, n in count.items() if key.startswith(f"제외레코드 {name} "))} for name in snapshot["inputs"]}

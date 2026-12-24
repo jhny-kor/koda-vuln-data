@@ -1,6 +1,6 @@
 """knowledge.db를 읽는 명령과 함수. 조회식은 자료 명세서 9절, 요약과 표시는 설계서 10.5절, 명령은 10.8절.
 
-    python3 knowledge_query.py <빌드 폴더> <CVE·GHSA·KISA 번호 | pkg:… | 제품 이름>… [--json]
+    python3 knowledge_query.py <빌드 폴더> <CVE·GHSA·KISA 번호 | pkg:… | cpe:2.3:… | 제품 이름>… [--json]
 
 이 명령과 Tracker가 같은 파일을 쓴다. 표준 라이브러리와 knowledge_versions.py만 쓴다.
 """
@@ -84,6 +84,7 @@ SPEC_QUERIES = (BY_ID, CONDITION, IDS, ISSUES, BY_NAME, BY_NAMED, NAMED_CLAIMS, 
 
 ID_FORMS = re.compile(r"CVE-[0-9]{4}-[0-9]{4,19}|GHSA(-[23456789cfghjmpqrvwx]{4}){3}|GO-[0-9]{4}-[0-9]{4,}|RUSTSEC-[0-9]{4}-[0-9]{4}"
                       r"|DSA-[0-9]+-[0-9]+|KISA-B[0-9]{7}-[0-9]{1,12}|CWE-[0-9]+|CAPEC-[0-9]+")
+PRODUCT_FORMS = re.compile(r"(product:[a-z0-9-]+|cpe:2\.3:[aho](?::(?:\\.|[^:\\])+){2})((?::(?:\\.|[^:\\])+)*)")
 KNOWN = {"hasNotice", "describes", "mentions", "product_status", "fixed_in", "informational", "hasWeakness", "hasAttackPattern", "hasAssessment",
          "catalogEntry", "withdrawn", "replacedBy", "hasTag", "hasReference"}
 WHO = {"nist-nvd": "NVD", "github": "GitHub", "kisa": "KISA", "cisa-kev": "CISA KEV", "first-epss": "FIRST EPSS", "mitre": "MITRE",
@@ -261,13 +262,15 @@ def reasons_of(summary):
 # ── 찾기 ──────────────────────────────────────────────
 
 def classify(build, text):
-    """입력을 (종류, 찾을 값)으로. 종류는 id, package, name."""
+    """입력을 (종류, 찾을 값)으로. 종류는 id, package, product, name."""
     text = text.strip()
     if text[:4].lower() == "pkg:":
         text = "pkg:" + text[4:]
         if not versions.split_purl(text):
             raise Refused(f"PURL 문법에 맞지 않음: {text}")
         return "package", text
+    if PRODUCT_FORMS.fullmatch(text.lower()):
+        return "product", text.lower()
     upper = text.upper()
     standard = "GHSA" + text[4:].lower() if upper.startswith("GHSA-") else upper
     if build.run("SELECT 1 FROM identifier i JOIN entity e ON e.n = i.entity WHERE value = :id AND kind <> 'product'", id=text):
@@ -281,7 +284,7 @@ def classify(build, text):
 
 def find(build, text):
     kind, value = classify(build, text)
-    return {"input": text, "kind": kind} | {"id": by_id, "package": by_package, "name": by_name}[kind](build, value)
+    return {"input": text, "kind": kind} | {"id": by_id, "package": by_package, "product": by_product, "name": by_name}[kind](build, value)
 
 
 def by_id(build, ident):
@@ -338,7 +341,9 @@ def by_name(build, text):
     key = versions.name_key(text)
     linked, named = build.run(BY_NAME, key=key, limit=-1), build.run(BY_NAMED, key=key, limit=-1)
     exact = [row for row in linked if row["name"] == key]
-    if len(exact) != 1 or not exact[0]["entity_id"].startswith("product:"):      # 대응표는 이름만 적힌 진술까지 이미 이었다
+    if len(table := [row for row in exact if row["entity_id"].startswith("product:")]) == 1:
+        exact = table                                   # 대응표는 이름만 적힌 진술까지 이미 이었다
+    else:
         exact += [row for row in named if row["name"] == key]
     # CVE도 제품 표도 없는 공지는 제목으로만 찾을 수 있다. 제목에서 제품을 정하지는 않는다(설계서 8.7절 7번)
     written = [claim | {"via": "self"} for claim in build.claims(NOTICES, key=key)
@@ -347,26 +352,43 @@ def by_name(build, text):
     out = {"key": key, "found": bool(linked or named or about), "linked": linked, "named": named, "notices": about, "subjects": None}
     if len(exact) == 1:
         row = exact[0]
+        out["exact"] = row
         if "entity_id" in row:
-            product, claims, about = row["entity_id"], {}, {}
-            if product.startswith("product:"):
-                out["product"] = table_product(build, product)
-            same = {product, *out.get("product", {}).get("ids", ())}
-            for ident in subjects_of(build, product):
-                rows = build.claims(BY_ID, id=ident)
-                named_here = {claim["subject"] for claim in rows if claim["asserter"] == "koda-curation" and claim["object"] == product}
-                claims[ident], about[ident] = [claim for claim in rows if claim["object"] in same or claim["predicate"] == "hasNotice" or (
-                    claim["subject"] in named_here and not claim["object"] and claim["predicate"] in ("product_status", "fixed_in"))], notices(rows)
+            out |= about_product(build, row["entity_id"])
         else:
-            claims, about = defaultdict(list), {}
+            claims = defaultdict(list)
             for claim in build.claims(NAMED_CLAIMS, name=row["name"], vendor=row["vendor"]):
                 product = claim["value"].get("product") or {}
                 if claim["predicate"] == "hasNotice" or (versions.name_key(product.get("name") or ""), versions.name_key(
                         product.get("vendor") or "")) == (row["name"], row["vendor"]):
                     claims[claim["subject"].partition(":")[2]].append(claim)
-        out |= {"exact": row, "subjects": [{"id": ident, "claims": found, "issues": build.issues(ident),
-             "notices": about.get(ident) or notices([claim | {"via": "self"} for claim in found])} for ident, found in sorted(claims.items())]}
+            out["subjects"] = [{"id": ident, "claims": found, "issues": build.issues(ident),
+                                "notices": notices([claim | {"via": "self"} for claim in found])} for ident, found in sorted(claims.items())]
     return out
+
+
+def by_product(build, text):
+    """제품 ID로. 대응표에 든 CPE는 대응표의 제품으로 찾는다. CPE 이름 전체를 넣으면 제품까지만 쓴다."""
+    ident, rest = PRODUCT_FORMS.fullmatch(text).groups()
+    rows = build.run("SELECT e.id FROM identifier i JOIN entity e ON e.n = i.entity WHERE i.value = :id AND e.kind = 'product' "
+                     "UNION ALL SELECT id FROM entity WHERE id = :id AND kind = 'product'", id=ident)
+    out = {"product_id": ident, "version_ignored": bool(rest), "found": False, "subjects": None}
+    if rows:
+        out |= about_product(build, rows[0]["id"])
+    return out | {"found": bool(out["subjects"])}
+
+
+def about_product(build, product):
+    """제품 하나의 자료: 취약점마다 이 제품의 주장. 대응표가 번호로 이은 원문(about)은 어느 진술이 이 제품의 것인지 몰라 제품 진술을 모두 준다."""
+    out, subjects = {"product": table_product(build, product)} if product.startswith("product:") else {}, []
+    same = {product, *out.get("product", {}).get("ids", ())}
+    for ident in subjects_of(build, product):
+        rows = build.claims(BY_ID, id=ident)
+        whole = {claim["subject"] for claim in rows if claim["asserter"] == "koda-curation" and claim["object"] == product}
+        subjects.append({"id": ident, "issues": build.issues(ident), "notices": notices(rows), "claims": [
+            claim for claim in rows if claim["object"] in same or claim["predicate"] == "hasNotice"
+            or claim["subject"] in whole and claim["predicate"] in ("product_status", "fixed_in")]})
+    return out | {"subjects": subjects}
 
 
 def table_product(build, product):
@@ -476,6 +498,13 @@ def cut(lines, limit=SHOW):
     return lines if len(lines) <= limit else [*lines[:limit], f"… {len(lines) - limit}건 줄임(--json으로 모두 보기)"]
 
 
+def cut_but_kisa(pairs):
+    """[(주장, 줄)]. KISA가 적은 줄은 줄이지 않고 뒤에 모은다."""
+    pairs = list(pairs)
+    return [*cut(line for claim, line in pairs if claim["asserter"] != "kisa"),
+            *dict.fromkeys(line for claim, line in pairs if claim["asserter"] == "kisa")]
+
+
 def issue_text(issue, ident):
     detail = {key: value for key, value in issue["detail"].items() if key != "claims"}
     owner = "" if issue["subject"].partition(":")[2] == ident else f"{issue['subject'].partition(':')[2]}: "
@@ -577,14 +606,14 @@ def show_id(build, found):
             targets = list(dict.fromkeys(claim["object"] for claim in pick[predicate] if claim["subject"] == own))
             named = [target.partition(":")[2] if not target.startswith("vuln:KISA-") else "번호가 적히지 않은 취약점들" for target in targets]
             yield from section(f"{title} {len(targets)}개", cut(named))
-    status = {claim["n"]: f"{product_label(claim)}: {range_text(claim['value'])} — {who(claim['asserter'])}{owner(claim, own)}{mark(claim)}"
-              for claim in pick["product_status"] if claim["via"] != "mentions"}
+    stated = {claim["n"]: claim for claim in pick["product_status"] if claim["via"] != "mentions"}
+    status = {n: f"{product_label(claim)}: {range_text(claim['value'])} — {who(claim['asserter'])}{owner(claim, own)}{mark(claim)}" for n, claim in stated.items()}
     fixed = {claim["n"]: f"{product_label(claim)}: {fixed_text(claim)}" for claim in pick["fixed_in"]
              if claim["via"] != "mentions" and claim["asserter"] != "kisa"}
     kisa = [fixed_text(claim) + owner(claim, own) for claim in pick["fixed_in"] if claim["via"] != "mentions" and claim["asserter"] == "kisa"]
     gone = {claim["n"] for claim in claims if claim["state"] in GONE}
-    lines = [line for n, line in status.items() if n not in gone]
-    yield from section(f"제품별 상태 {len(lines)}건", cut(lines))
+    yield from section(f"제품별 상태 {len(status.keys() - gone)}건", cut_but_kisa((stated[n], line) for n, line in status.items() if n not in gone))
+    lines = [n for n, claim in stated.items() if n not in gone and claim["asserter"] != "koda-curation"]      # 대응표는 영향이나 해결을 말하지 않는다
     if own.startswith("vuln:") and not lines:
         yield "  철회되지 않은 자료에서 이 취약점의 제품 상태를 찾지 못함(영향 없음이라는 뜻이 아님)"
     yield from section("해결 버전", cut(line for n, line in fixed.items() if n not in gone)
@@ -666,7 +695,7 @@ def vulnerability_lines(x, found):
             yield f"      권고 {advisory}가 취약점 {count}개를 함께 다룸"
     for claim in x["informational"]:
         yield f"      알림: {claim['value']['type']} — {who(claim['asserter'])} {claim['record_id']}{mark(claim)}"
-    yield from (f"      KISA 제안 버전 {line}" for line in cut(fixed_text(claim) for claim in x["kisa"]))
+    yield from (f"      KISA 제안 버전 {line}" for line in dict.fromkeys(fixed_text(claim) for claim in x["kisa"]))
     yield from (f"      KISA 공지 {line}" for line in notice_lines(x["notices"]))
     yield from (f"      이슈: {line}" for line in issue_lines(x["issues"], x["id"]))
 
@@ -687,6 +716,21 @@ def show_name(build, found):
     yield from section(f"이름만 있음 {len(found['named'])}개", cut(
         f"{row['name']}{' / ' + row['vendor'] if row['vendor'] else ''} (레코드 {row['records']}건)" for row in found["named"]))
     yield from section(f"제목이나 제품 표에 이 글자가 있는 KISA 공지 {len(found['notices'])}건", list(notice_lines(found["notices"])))
+    yield from product_lines(found)
+
+
+def show_product(build, found):
+    yield f"{found['input']} — 제품으로 찾음: {found['product_id']}" + (", 버전은 보지 않음" if found["version_ignored"] else "")
+    if found["subjects"] is None:
+        yield "  이 자료에 없음(영향 없음이라는 뜻이 아님)"
+        return
+    yield from product_lines(found)
+    if not found["subjects"] and "product" not in found:
+        yield "  이 제품에 대한 주장 없음(영향 없음이라는 뜻이 아님)"
+
+
+def product_lines(found):
+    """찾은 제품의 취약점과 공지."""
     if product := found.get("product"):
         yield (f"  {product['name']}({product['id']})의 자료: KODA 대응표로 모음, {'사람이 검토함' if product['reviewed'] else '사람이 검토하기 전'}"
                + (f". 같은 제품으로 본 식별자 {', '.join(product['ids'])}" if product["ids"] else ""))
@@ -697,9 +741,9 @@ def show_name(build, found):
     for subject in found["subjects"] or ():
         yield f"  {subject['id']}"
         rows = [claim for claim in subject["claims"] if claim["predicate"] != "hasNotice"]
-        yield from (f"    {line}" for line in cut(
+        yield from (f"    {line}" for line in cut_but_kisa((claim,
             fixed_text(claim) if claim["predicate"] == "fixed_in" else f"{product_label(claim)}: "
-            + (range_text(claim["value"]) if claim["predicate"] == "product_status" else claim["value"]["type"]) + f" — {who(claim['asserter'])}{mark(claim)}"
+            + (range_text(claim["value"]) if claim["predicate"] == "product_status" else claim["value"]["type"]) + f" — {who(claim['asserter'])}{mark(claim)}")
             for claim in sorted(rows, key=rank)))
         yield from (f"    공지 {line}" for line in notice_lines(subject["notices"]))
         if subject["notices"] and versioned.isdisjoint(claim["record_id"] for claim in subject["claims"]):
@@ -721,7 +765,7 @@ def header(build):
 def main(arguments):
     parser = argparse.ArgumentParser(description="knowledge.db 조회")
     parser.add_argument("build", help="빌드 폴더")
-    parser.add_argument("inputs", nargs="+", help="CVE·GHSA·KISA 번호, pkg:…, 제품 이름")
+    parser.add_argument("inputs", nargs="+", help="CVE·GHSA·KISA 번호, pkg:…, cpe:2.3:…, product:…, 제품 이름")
     parser.add_argument("--json", action="store_true", help="원문 위치까지 모두 JSON으로")
     options = parser.parse_args(arguments)
     try:
@@ -748,7 +792,7 @@ def answer(build, options):
         if options.json:
             results.append(found)
         else:
-            show = {"id": show_id, "package": show_package, "name": show_name}[found["kind"]]
+            show = {"id": show_id, "package": show_package, "product": show_product, "name": show_name}[found["kind"]]
             print("", *map(safe, show(build, found)), sep="\n")
     if options.json:
         meta = {key: build.manifest[key] for key in ("build_id", "built_at", "logical_hash")}

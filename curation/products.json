@@ -88,10 +88,11 @@
    "names": ["Crownix Report", "Crownix Report 6.0", "Crownix ERS & Report 6.0", "CROWNIX Report & ERS 6.0", "ERS DataServer", "ERS ReportingServer 엔진(JavaViewer)"],
    "vendors": ["M2Soft", "엠투소프트"],
    "cpe": [],
-   "about": ["KISA-B0000133-25843", "KISA-B0000133-25844"],
+   "about": ["KISA-B0000133-25843", "KISA-B0000133-25844", "CVE-2024-57336", "CVE-2024-57337", "CVE-2024-57338"],
    "evidence": [{"id": "KISA-B0000133-24464", "sha256": "43ac0336b95d282bdf32391bd7e07ca1bf7871219d450f5062c60f03278e740c"}, {"id": "KISA-B0000133-25844", "sha256": "7c339894f2fcdf9fc3454253dd9a982f92cbd92d70518fe3bf89e3f431b17fda"}, {"id": "KISA-B0000133-72285", "sha256": "526cbdefc158cdf18aaf83398ae74093094cfede53ef2c47e205106170f354c1"}],
    "reviewedBy": null,
-   "reviewed": null
+   "reviewed": null,
+   "note": "CVE-2024-57336~57338은 제품 칸이 n/a이고 설명에만 M2Soft CROWNIX Report & ERS라고 적혀 있어 번호로 잇습니다."
   },
   {
    "id": "dext5-upload",
@@ -133,12 +134,12 @@
    "name": "INNORIX Agent",
    "names": ["INNORIX Agent", "INNORIX Agent.exe", "이노릭스 Agent"],
    "vendors": ["INNORIX", "이노릭스"],
-   "cpe": ["cpe:2.3:a:innorix:file_transfer_solution"],
-   "about": ["KISA-B0000133-66748", "KISA-B0000133-72210"],
+   "cpe": [],
+   "about": ["KISA-B0000133-66748", "KISA-B0000133-72210", "CVE-2020-7851"],
    "evidence": [{"id": "KISA-B0000302-35983", "sha256": "edff443c9f25ebf43371cb398254e7e20aa27912a339b576bb9f3fdf8e623e0f"}, {"id": "KISA-B0000133-66748", "sha256": "6b4413d934aa59b05a4293b3193c5198add50a0295ae8fa9984096f13fd8941f"}, {"id": "KISA-B0000133-71686", "sha256": "4700febe237a9462c0aaa4f9648b66448bfe469b8c5db0e716416dbf61876523"}, {"id": "KISA-B0000133-72210", "sha256": "0968757b1d1ff1318baea52cf89c006e35d68de382e51acee3796af00b0056f0"}],
    "reviewedBy": null,
    "reviewed": null,
-   "note": "KISA-B0000133-72210의 표에는 제품이 'Agent'로만 적혀 있어 공지 번호로 잇습니다. Innorix WP는 다른 제품으로 보고 넣지 않았습니다."
+   "note": "KISA-B0000133-72210은 본문에 'INNORIX社의 Agent', 표에는 'Agent'로만 적혀 있어 공지 번호로 잇습니다. 영향 버전이 1.x로 다른 공지의 9.2.18.x와 달라, 검토할 때 같은 제품인지 확인해야 합니다. cpe:2.3:a:innorix:file_transfer_solution은 솔루션 전체의 이름이라 넣지 않고 CVE-2020-7851을 번호로 이었습니다. Innorix WP는 다른 제품으로 보고 넣지 않았습니다."
   },
   {
    "id": "secuve-tos",
