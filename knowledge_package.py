@@ -40,6 +40,7 @@ SMALL = 65536
 
 def openssl(*arguments, data=None):
     done = subprocess.run(["openssl", *map(str, arguments)], input=data, capture_output=True, text=True, check=False)
+    need("Could not find private key" not in done.stderr, "개인키를 열지 못함(암호가 틀림). 남은 파일은 없으니 같은 명령을 다시 실행하면 됨")
     need(done.returncode == 0, f"openssl {arguments[0]} 실패(3.5 이상이어야 함): {done.stderr.strip()[-300:]}")
     return done.stdout
 

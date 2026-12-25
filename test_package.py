@@ -324,6 +324,9 @@ class PackageTest(unittest.TestCase):
         for path in keys.glob("*.key.pem"):
             self.assertEqual(path.stat().st_mode & 0o077, 0)
             self.assertIn(f":{600_000:06X}\n", subprocess.run(["openssl", "asn1parse", "-in", path], capture_output=True, text=True, check=True).stdout)
+        shown = self.terminal(f"kp.make(root, {BUILD!r}, 'k2027', {str(keys)!r}, datetime.now(UTC))", root, 1, answer=b"not-the-one\n", code=1)
+        self.assertIn("암호가 틀림", shown.decode())
+        self.assertEqual(list((root / "packages").iterdir()), [])
         shown = self.terminal(f"kp.make(root, {BUILD!r}, 'k2027', {str(keys)!r}, datetime.now(UTC))", root, 2)
         package = root / "packages/koda-vulnerability-knowledge-20261224-010203.7z"
         self.assertTrue(package.exists(), shown)
