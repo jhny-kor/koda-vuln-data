@@ -2,7 +2,7 @@
 
 KODA가 쓰는 취약점 자료의 수집·정제 설계와 자료 명세서입니다. 맥미니의 작업 폴더는 `~/Documents/security-data`이고, 받은 원본도 이 폴더에 저장하지만 git에는 올리지 않습니다.
 
-- 설계: [vulnerability-knowledge-design-ko.md](vulnerability-knowledge-design-ko.md) (초안 5.24)
+- 설계: [vulnerability-knowledge-design-ko.md](vulnerability-knowledge-design-ko.md) (초안 5.25)
 - 자료 명세서: [vulnerability-data-spec-ko.md](vulnerability-data-spec-ko.md). Tracker는 이 문서를 보고 구현합니다
 - 기계가 읽는 정의: [schema/knowledge.sql](schema/knowledge.sql), [schema/claim-value.schema.json](schema/claim-value.schema.json), [sources.json](sources.json)
 - 양자내성암호 적용 대상: [pqc-application-scope-ko.md](pqc-application-scope-ko.md)
@@ -71,7 +71,7 @@ python3 knowledge_package.py make <빌드 ID> <KEY_ID> <키 폴더>
 
 - **시험용 키:** KEY_ID를 `test-`로 시작하면 암호 없이 만들고, 반입 파일 이름 끝에 `-test`가 붙습니다. 운영 Tracker에는 시험용 공개키를 등록하지 않습니다.
 - **실제 키:** 암호가 있어야 합니다. 매체를 잃어버렸을 때 키를 지키는 것은 암호뿐이므로 20자 이상으로 길게 정합니다. 암호는 `openssl`이 터미널에서 묻습니다(만들 때 키마다 두 번, 서명할 때 키마다 한 번). 키는 이동식 매체에 두고, "서명함"이 나오면 매체를 분리해도 됩니다.
-- **Tracker에 올리기:** 지식 자료 반입이 든 Tracker가 필요하고, 그 Tracker의 `koda_tracker/knowledge_keys/`에 이 키의 공개키 두 개가 있어야 합니다. 지금은 등록된 키가 없어 모든 파일을 거부합니다.
+- **Tracker에 올리기:** 지식 자료 반입이 든 Tracker가 필요하고, 그 Tracker의 `koda_tracker/knowledge_keys/`에 이 키의 공개키 두 개가 있어야 합니다. 실제 키 `20261225`의 공개키는 2026-12-25에 넣었습니다. 그 전의 Tracker는 모든 파일을 거부합니다.
 
 ## 폴더 구조
 
@@ -101,7 +101,7 @@ python3 knowledge_package.py make <빌드 ID> <KEY_ID> <키 폴더>
   | Debian OVAL(12, 13) | 138,406(DSA 1,536) | Alpine secdb(3.22~3.25) | 45,518 |
 
   KISA는 사이트의 총 게시물 수와 같습니다. 첨부 106개는 이름만 기록했습니다.
-- **구현:** 수집기, 비교기, 정규화, 빌더, 조회 명령(1~3단계)을 구현했고, 출처 12개 전체로 `knowledge.db`를 만들어 확인했습니다(주장 7,253,103건, 4.9GB, 설계서 10.8절). 국산 제품 대응표도 넣었습니다(설계서 10.4절). 4단계는 반입 파일을 만들고 서명하는 명령과 Tracker의 반입·되돌리기와 관리 화면, 취약점 근거 화면, 검색 화면까지 구현했습니다(설계서 10.5절, 11.1~11.5절). 남은 것은 실제 서명 키, 통합 파일에 함께 넣기, 이전 반입본과의 비교입니다.
+- **구현:** 수집기, 비교기, 정규화, 빌더, 조회 명령(1~3단계)을 구현했고, 출처 12개 전체로 `knowledge.db`를 만들어 확인했습니다(주장 7,253,103건, 4.9GB, 설계서 10.8절). 국산 제품 대응표도 넣었습니다(설계서 10.4절). 4단계는 반입 파일을 만들고 서명하는 명령과 Tracker의 반입·되돌리기와 관리 화면, 취약점 근거 화면, 검색 화면까지 구현했습니다(설계서 10.5절, 11.1~11.5절). 실제 서명 키(`20261225`)를 만들어 Tracker에 등록했습니다. 남은 것은 통합 파일에 함께 넣기와 이전 반입본과의 비교입니다.
 - **백업:** 하지 않습니다(2026-12-24 결정, 설계서 6.7절).
 - **기다리는 것:** KISA에 이용조건과 첨부 받는 방법을 문의합니다. 문의문은 아직 보내지 않았습니다(설계서 12절 9·10번).
 - **환경:** 디스크 여유 약 49GB(빌드 하나가 약 5GB를 차지함), Python SQLite 3.54.1(FTS5 trigram 사용 가능). `grype`는 설치돼 있지 않습니다.
